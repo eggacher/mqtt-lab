@@ -2,6 +2,7 @@ package eventlog_test
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -222,6 +223,38 @@ func TestEventlogIntegrationWithBroker(t *testing.T) {
 	}
 	if strings.Contains(out, "raw=") {
 		t.Error("未开 trace 时不应打印 raw 十六进制")
+	}
+}
+
+// TestDisconnectReportsPublishedWill 验证 mochi 的 sendLWT 把 Will.Flag 清 0 后，
+// DISCONNECT 事件仍然能正确报告 will=true（由 OnWill 打标记、OnDisconnect 消费）。
+func TestDisconnectReportsPublishedWill(t *testing.T) {
+	var buf bytes.Buffer
+	h := eventlog.New(eventlog.Options{Out: &buf})
+	if err := h.Init(nil); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	cl := &mqtt.Client{ID: "will-client"}
+	will := mqtt.Will{TopicName: "lab/will", Payload: []byte("bye"), Qos: 1}
+	if _, err := h.OnWill(cl, will); err != nil {
+		t.Fatalf("OnWill: %v", err)
+	}
+	h.OnWillSent(cl, packets.Packet{
+		FixedHeader: packets.FixedHeader{Type: packets.Publish, Qos: 1},
+		TopicName:   "lab/will",
+		Payload:     []byte("bye"),
+	})
+	// 模拟 mochi sendLWT 已把 Will.Flag 清 0 之后再触发 OnDisconnect。
+	cl.Properties.Will.Flag = 0
+	h.OnDisconnect(cl, errors.New("EOF"), true)
+	if !strings.Contains(buf.String(), `event=DISCONNECT client="will-client" error="EOF" expire=true clean_session=false will=true`) {
+		t.Fatalf("已发布遗嘱的 DISCONNECT 应报告 will=true，实际日志:\n%s", buf.String())
+	}
+
+	// 没有新的 OnWill 时，下一次 DISCONNECT 应回到 will=false。
+	h.OnDisconnect(cl, nil, true)
+	if !strings.Contains(buf.String(), `event=DISCONNECT client="will-client" error="" expire=true clean_session=false will=false`) {
+		t.Fatalf("未发布遗嘱的 DISCONNECT 应报告 will=false，实际日志:\n%s", buf.String())
 	}
 }
 
