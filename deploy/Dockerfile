@@ -7,6 +7,7 @@ FROM golang:1.24-alpine AS build
 
 WORKDIR /src
 COPY go.mod go.sum ./
+ENV GOPROXY=https://goproxy.cn,direct
 RUN go mod download
 
 # 只拷贝 mqttd 需要的模块，避免把 android/、web/ 等大目录放进构建上下文
