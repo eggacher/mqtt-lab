@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mqtt-lab · 假摄像头（Mac 网页摄像头自测）</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="fakecam">
+  <div class="page">
+    <header class="top">
+      <div>
+        <h1>mqtt-lab · 假摄像头</h1>
+        <div class="sub">开发 / 测试用摄像头端：用 Mac 网页摄像头 + 麦克风扮演手机，按信令协议与网页观看端联调</div>
+      </div>
+      <nav>
+        <a href="index.html">网页观看端 →</a>
+        <span style="color: var(--muted)">文档：docs/webrtc.md</span>
+      </nav>
+    </header>
+
+    <section class="card controls">
+      <div class="field">
+        <label for="wsUrl">MQTT over WebSocket 地址</label>
+        <input id="wsUrl" type="text" autocomplete="off" spellcheck="false" placeholder="ws://192.168.2.16:8086">
+      </div>
+      <div class="field">
+        <label for="camId">camId（摄像头端 from 固定用 camId）</label>
+        <input id="camId" type="text" autocomplete="off" spellcheck="false" value="phone" placeholder="phone">
+      </div>
+      <div class="buttons">
+        <div class="switch-row">
+          <label class="switch" for="liveToggle">
+            <input id="liveToggle" type="checkbox">
+            <span>开始直播</span>
+          </label>
+          <label class="switch" for="micToggle" title="停止直播后可切换">
+            <input id="micToggle" type="checkbox" checked>
+            <span>麦克风</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <div id="banner" class="banner"></div>
+
+    <section class="card statusbar">
+      <span class="status-item" id="mqttStatus"><span class="dot"></span>MQTT: <strong>未连接</strong></span>
+      <span class="status-item" id="pcStatus"><span class="dot"></span>PC: <strong>未建立</strong></span>
+      <span class="status-item" id="viewerState"><span class="dot"></span>观看端: <strong>—</strong></span>
+      <span class="status-item" id="trackState">本地轨道: <strong>未采集</strong></span>
+    </section>
+
+    <div class="layout">
+      <section class="card video-card">
+        <div class="video-wrap">
+          <video id="localVideo" autoplay playsinline muted></video>
+          <div id="videoPlaceholder" class="video-placeholder">
+            <div style="font-size: 28px">🎥</div>
+            <div>直播未开始</div>
+            <div>打开右上角「开始直播」开关，浏览器会请求摄像头与麦克风权限</div>
+          </div>
+        </div>
+        <div class="video-meta">
+          <span>本地预览（muted，不会回传给自己）</span>
+          <span>默认理想参数：1280×720 @ 30fps</span>
+        </div>
+      </section>
+
+      <div class="stack">
+        <section class="card">
+          <h2 class="panel-title">摄像头端行为 <span class="hint">对应信令协议摄像头端 1~4</span></h2>
+          <div style="color: var(--muted); font-size: 12.5px; line-height: 1.7">
+            ① 打开开关：采集 + 本地预览 + 订阅 <code>webrtc/{camId}/cmd</code>（QoS 1）<br>
+            ② 收到 <code>offer</code>：若已有观看端先发 <code>bye(reason=replaced)</code> 并关旧 PC；新 PC 加视频轨（麦克风开时加音频轨），回答 <code>answer</code> + trickle <code>candidate</code> + <code>state=connecting/connected</code><br>
+            ③ 收到 <code>candidate</code> → <code>addIceCandidate</code>；收到 <code>bye</code> → 关 PC（直播继续等下一个观看端）<br>
+            ④ 关闭开关：给当前观看端发 <code>bye</code> → 退订 → 停止采集 → 释放 PC
+          </div>
+        </section>
+
+        <section class="card log-card">
+          <h2 class="panel-title">
+            <span>信令日志（SDP 已截断）</span>
+            <span class="log-toolbar"><button id="clearLogBtn" type="button">清空</button></span>
+          </h2>
+          <div id="log" class="log" aria-live="polite"></div>
+        </section>
+      </div>
+    </div>
+
+    <footer class="note">
+      提示：浏览器只在安全上下文开放网页摄像头，请用 <code>http://localhost:8090/fakecam.html</code> 或 <code>127.0.0.1</code> 打开本页（观看端可从局域网 IP 打开）
+    </footer>
+  </div>
+
+  <script src="vendor/mqtt.min.js"></script>
+  <script src="signaling.js"></script>
+  <script src="fakecam.js"></script>
+</body>
+</html>
