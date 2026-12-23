@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 简单的 MQTT 主题图标：中心节点 + 两侧信号弧 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,50a8,8 0 1,0 0,16a8,8 0 1,0 0,-16z" />
+    <path
+        android:strokeColor="#7FD6FF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M36,41a22,22 0 0,0 0,34" />
+    <path
+        android:strokeColor="#7FD6FF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M72,41a22,22 0 0,1 0,34" />
+    <path
+        android:strokeColor="#B8ECFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M25,31a38,38 0 0,0 0,54" />
+    <path
+        android:strokeColor="#B8ECFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M83,31a38,38 0 0,1 0,54" />
+</vector>
