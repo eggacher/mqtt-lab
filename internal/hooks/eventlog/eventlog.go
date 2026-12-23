@@ -163,6 +163,8 @@ func hexPreview(b []byte, maxBytes int) string {
 	if len(b) == 0 {
 		return `""`
 	}
+	// 先记住原始长度：截断后 len(b) 只是预览长度，不能再拿来当"共 N 字节"。
+	total := len(b)
 	truncated := false
 	if len(b) > maxBytes {
 		b = b[:maxBytes]
@@ -176,7 +178,7 @@ func hexPreview(b []byte, maxBytes int) string {
 	}
 	s := strings.Join(parts, " ")
 	if truncated {
-		s += fmt.Sprintf("...(共 %d 字节)", len(b))
+		s += fmt.Sprintf("...(共 %d 字节)", total)
 	}
 	return s
 }
@@ -216,11 +218,7 @@ func (h *Hook) packetFields(pk packets.Packet) []string {
 		)
 	}
 	if len(pk.Filters) > 0 {
-		filters := make([]string, 0, len(pk.Filters))
-		for _, f := range pk.Filters {
-			filters = append(filters, f.Filter+"@qos"+num(int(f.Qos)))
-		}
-		kv = append(kv, "filters=["+strings.Join(filters, ",")+"]")
+		kv = append(kv, "filters="+bracketFilters(pk.Filters))
 	}
 	if len(pk.ReasonCodes) > 0 {
 		kv = append(kv, "reason_codes="+fmt.Sprintf("%v", pk.ReasonCodes))
@@ -483,7 +481,7 @@ func (h *Hook) OnSubscribe(cl *mqtt.Client, pk packets.Packet) packets.Packet {
 	kv := []string{
 		"client=" + quote(clientID(cl)),
 		"packet_id=" + num(int(pk.PacketID)),
-		"subscriptions=" + filtersString(pk.Filters),
+		"subscriptions=" + bracketFilters(pk.Filters),
 	}
 	h.emit("SUBSCRIBE", kv...)
 	return pk
@@ -494,7 +492,7 @@ func (h *Hook) OnSubscribed(cl *mqtt.Client, pk packets.Packet, reasonCodes []by
 	h.emit("SUBSCRIBED",
 		"client="+quote(clientID(cl)),
 		"packet_id="+num(int(pk.PacketID)),
-		"subscriptions="+filtersString(pk.Filters),
+		"subscriptions="+bracketFilters(pk.Filters),
 		"reason_codes="+fmt.Sprintf("%v", reasonCodes),
 	)
 }
@@ -518,7 +516,7 @@ func (h *Hook) OnUnsubscribe(cl *mqtt.Client, pk packets.Packet) packets.Packet 
 	h.emit("UNSUBSCRIBE",
 		"client="+quote(clientID(cl)),
 		"packet_id="+num(int(pk.PacketID)),
-		"filters=["+filtersString(pk.Filters)+"]",
+		"filters="+bracketFilterNames(pk.Filters),
 	)
 	return pk
 }
@@ -528,16 +526,26 @@ func (h *Hook) OnUnsubscribed(cl *mqtt.Client, pk packets.Packet) {
 	h.emit("UNSUBSCRIBED",
 		"client="+quote(clientID(cl)),
 		"packet_id="+num(int(pk.PacketID)),
-		"filters=["+filtersString(pk.Filters)+"]",
+		"filters="+bracketFilterNames(pk.Filters),
 	)
 }
 
-func filtersString(filters packets.Subscriptions) string {
+// bracketFilters 把订阅列表格式化为 "[filter@qosN,...]"（带方括号，和 packetFields 风格一致）。
+func bracketFilters(filters packets.Subscriptions) string {
 	parts := make([]string, 0, len(filters))
 	for _, f := range filters {
 		parts = append(parts, f.Filter+"@qos"+num(int(f.Qos)))
 	}
-	return strings.Join(parts, ",")
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+// bracketFilterNames 只列过滤器名（UNSUBSCRIBE 没有 QoS 字段），格式 "[filter,...]"。
+func bracketFilterNames(filters packets.Subscriptions) string {
+	parts := make([]string, 0, len(filters))
+	for _, f := range filters {
+		parts = append(parts, f.Filter)
+	}
+	return "[" + strings.Join(parts, ",") + "]"
 }
 
 // ---------------------------------------------------------------------------

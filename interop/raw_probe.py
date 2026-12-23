@@ -10,7 +10,8 @@
   python3 interop/raw_probe.py bad-topic  HOST PORT
       发 PUBLISH(topic="a/+/b")，验证 broker 按协议错误断开连接 [MQTT-3.3.2-2]。
   python3 interop/raw_probe.py bad-filter HOST PORT
-      发 SUBSCRIBE(filter="a/#/b")，验证 broker 按协议错误断开连接 [MQTT-4.7.3-2]。
+      发 SUBSCRIBE(filter="a/#/b")，验证 broker 拒绝该非法订阅 [MQTT-4.7.3-2]：
+      合规的拒绝方式有两种——直接断开连接，或回 SUBACK 失败码 0x80（mochi 用后者）。
 
 脚本成功时退出码为 0，并打印一行可读结果；失败时退出码为 1。
 """

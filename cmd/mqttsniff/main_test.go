@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 
 	paho "github.com/eclipse/paho.mqtt.golang"
 
+	labmqtt "github.com/eggacher/mqtt-lab/broker/mqtt"
 	"github.com/eggacher/mqtt-lab/internal/brokerapp"
 )
 
@@ -180,5 +182,119 @@ func TestSniffProxyWithoutHex(t *testing.T) {
 	}
 	if strings.Contains(out, "raw[") {
 		t.Errorf("未开 -hex 时不应打印原始字节:\n%s", out)
+	}
+}
+
+// TestSniffProxyPassthroughOnDecodeError 验证：当 mqttsniff 自己的解码器拒绝某个报文时
+// （我们的 SUBSCRIBE filter 校验比 mochi 严格，a/#/b 会被我们判为畸形），
+// 代理不会断开连接，而是先原样转发已读字节，再把两个方向切换为 io.Copy 透传。
+// 因此客户端仍能收到 broker 的真实响应：SUBACK 失败码 0x80（90 03 00 01 80）。
+func TestSniffProxyPassthroughOnDecodeError(t *testing.T) {
+	app, err := brokerapp.New(brokerapp.Config{
+		Addr:           "127.0.0.1:0",
+		AllowAnonymous: true,
+		EventOut:       io.Discard,
+		MochiLogOut:    io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("brokerapp.New: %v", err)
+	}
+	if err := app.Serve(); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	var buf safeBuffer
+	p := &proxy{
+		upstream: app.Addr(),
+		hex:      true,
+		logger:   log.New(&buf, "", 0),
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	go p.Serve(ln) //nolint:errcheck // listener 关闭时 Serve 返回
+	t.Cleanup(func() { ln.Close() })
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// 1. 正常 CONNECT → 经代理收到 CONNACK
+	connect := labmqtt.NewConnect("sniff-bad-filter")
+	connect.KeepAlive = 30
+	rawConnect, err := connect.Encode()
+	if err != nil {
+		t.Fatalf("Encode CONNECT: %v", err)
+	}
+	if _, err := conn.Write(rawConnect); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	ackPkt, _, err := labmqtt.ReadPacket(conn)
+	if err != nil {
+		t.Fatalf("读取 CONNACK 失败: %v", err)
+	}
+	ack, ok := ackPkt.(*labmqtt.Connack)
+	if !ok || ack.ReturnCode != labmqtt.ConnackAccepted {
+		t.Fatalf("CONNACK 不符: %v", ackPkt)
+	}
+
+	// 2. 手写一个非法 SUBSCRIBE（filter = "a/#/b"）：我们的 Encode 会拒绝，所以直接写原始字节
+	//    82 0a | 00 01 | 00 05 "a/#/b" | 00
+	badSubscribe := []byte{0x82, 0x0a, 0x00, 0x01, 0x00, 0x05, 'a', '/', '#', '/', 'b', 0x00}
+	if _, err := conn.Write(badSubscribe); err != nil {
+		t.Fatalf("write SUBSCRIBE: %v", err)
+	}
+
+	// 3. 关键断言：客户端应收到 mochi 的 SUBACK 0x80，而不是连接被 mqttsniff 断开
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("读取 SUBACK 失败（连接被断开？）: %v", err)
+	}
+	want := []byte{0x90, 0x03, 0x00, 0x01, 0x80}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("SUBACK = % X，期望 % X", got, want)
+	}
+
+	// 4. 透传仍然可用：连接保持打开，PINGREQ → PINGRESP 正常
+	if _, err := conn.Write([]byte{0xc0, 0x00}); err != nil {
+		t.Fatalf("write PINGREQ: %v", err)
+	}
+	pong := make([]byte, 2)
+	if _, err := io.ReadFull(conn, pong); err != nil {
+		t.Fatalf("透传模式下读取 PINGRESP 失败: %v", err)
+	}
+	if !bytes.Equal(pong, []byte{0xd0, 0x00}) {
+		t.Fatalf("PINGRESP = % X，期望 D0 00", pong)
+	}
+
+	// 正常 DISCONNECT 后关闭
+	_, _ = conn.Write([]byte{0xe0, 0x00})
+	conn.Close()
+
+	// 5. 代理日志应记录"无法解析...转为透传"，并且有方向切换到了 io.Copy
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		out := buf.String()
+		if strings.Contains(out, "无法解析") && strings.Contains(out, "转为透传") &&
+			strings.Contains(out, "io.Copy") && strings.Contains(out, "代理结束") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待代理透传日志超时，当前日志:\n%s", out)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "C->B 无法解析:") {
+		t.Errorf("日志应记录 C->B 方向解码失败，当前:\n%s", out)
+	}
+	// 解码失败时已读出的原始 SUBSCRIBE 字节应先被原样转发（-hex 日志里能看到 82 0a ...）
+	if !strings.Contains(out, "raw[12]=82 0a 00 01 00 05 61 2f 23 2f 62 00") {
+		t.Errorf("日志应显示被原样转发的 SUBSCRIBE 原始字节，当前:\n%s", out)
 	}
 }

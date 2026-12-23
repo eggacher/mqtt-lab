@@ -179,6 +179,13 @@ flags：
 ./bin/mqttsniff -listen :1884 -upstream 127.0.0.1:1883
 ```
 
+**解码失败时不会断开连接**：`mqttsniff` 复用 `broker/mqtt` 的严格校验（比 mochi 严格，例如 SUBSCRIBE filter
+`a/#/b` 我们判为畸形、mochi 会回 SUBACK `0x80`；剩余长度超过 16MB 我们拒绝、mochi 接受）。
+遇到无法解析的报文时，`mqttsniff` 会先打印一行
+`conn=N <dir> 无法解析: <err>，转为透传`，把已读出的原始字节原样转发给 broker，
+然后这条连接的两个方向都切换为 `io.Copy` 透传直到结束——客户端仍会收到 broker 的真实响应
+（如 `90 03 00 01 80`），抓包工具本身不改变 broker 的行为。
+
 ## 5. 测试与 CI 本地等价命令
 
 ```bash

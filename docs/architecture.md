@@ -42,9 +42,9 @@ flowchart LR
 | 命令行客户端 | `cmd/mqttc/` | 我们（基于 Paho） | `pub` / `sub` |
 | 互通测试 | `interop/` | 我们 | Paho 自动化测试 + mosquitto 矩阵（容器） |
 
-> **为什么 broker 核心不再自写**：owner 拍板"从零写协议实现有点考验它；不需要一定从 0 写"，
-> 于是协议状态机交给生产级框架 mochi-mqtt，我们保留学习价值最高的部分：
-> 自己写一套编解码（并用 mochi 的 packets 做交叉验证）、事件日志 hooks、抓包代理和文档。
+> **为什么 broker 核心不再自写**：项目决定把协议状态机交给生产级框架 mochi-mqtt，
+> 我们保留学习价值最高的部分：自己写一套编解码（并用 mochi 的 packets 做交叉验证）、
+> 事件日志 hooks、抓包代理和文档。
 > mochi-mqtt 的许可证是 **MIT**（`LICENSE.md`，Copyright (c) 2023 Mochi-MQTT Organisation，
 > 2019/2022/2023 Jonathan Blake (mochi-co)；v2.7.9 实际内容见依赖模块缓存）。
 

@@ -13,8 +13,8 @@
 - **互通测试**（`interop/`）：Paho 自动化断言 + `eclipse-mosquitto` 矩阵（docker 或本机），20 项全绿。
 - **Android App**（`android/`，由另一位同学在独立分支开发）：Kotlin + Jetpack Compose + HiveMQ MQTT Client。
 
-> 说明：最初计划是 broker 也全部从零手写。owner 体验后决定"协议状态机交给成熟框架，
-> 把学习重心放在编解码、事件日志、抓包工具和文档上"，所以现在 broker 核心是 mochi-mqtt，
+> 说明：最初计划是 broker 也全部从零手写。后来项目决定把协议状态机交给成熟框架，
+> 把学习重心放在编解码、事件日志、抓包工具和文档上，所以现在 broker 核心是 mochi-mqtt，
 > 不再宣称"只用标准库"。`broker/mqtt` 仍然不依赖第三方库，并继续被交叉验证、
 > `mqttsniff`、`mqttc` 复用。
 

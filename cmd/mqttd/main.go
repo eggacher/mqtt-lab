@@ -17,6 +17,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -53,7 +54,7 @@ func main() {
 	if err := app.Serve(); err != nil {
 		log.Fatalf("mqttd 启动失败: %v", err)
 	}
-	log.Printf("mqttd 正在监听 %s（协议 MQTT 3.1.1 / mochi-mqtt v2.7.9）", app.Addr())
+	log.Printf("mqttd 正在监听 %s（协议 MQTT 3.1.1 / mochi-mqtt %s）", app.Addr(), mochiVersion())
 	log.Printf("配置: allow-anonymous=%t auth-file=%q debug=%t trace=%t", *allowAnonymous, *authFile, *debug, *trace)
 	log.Printf("提示: 手机 App 把 broker 地址填成 127.0.0.1:1883 前，先执行 adb reverse tcp:1883 tcp:1883")
 
@@ -76,4 +77,28 @@ func main() {
 	case <-time.After(5 * time.Second):
 		log.Printf("优雅关闭超过 5 秒，强制退出")
 	}
+}
+
+// mochiVersion 从 Go 构建信息里读取 mochi-mqtt 的实际依赖版本，避免在日志里硬编码版本号。
+// 读不到时返回 "unknown"（例如使用 -buildmode 剥离了模块信息）。
+func mochiVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	for _, dep := range info.Deps {
+		if dep.Path != "github.com/mochi-mqtt/server/v2" {
+			continue
+		}
+		if dep.Replace != nil {
+			if dep.Replace.Version != "" {
+				return dep.Replace.Version
+			}
+			return dep.Replace.Path
+		}
+		if dep.Version != "" {
+			return dep.Version
+		}
+	}
+	return "unknown"
 }

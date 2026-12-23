@@ -337,7 +337,7 @@ std_sub_start "$victim_name" "$victim_out" -i "$victim_id" -t "interop/will/keep
   --will-topic "interop/will/std" --will-payload "std-killed-by-9" --will-qos 1 -W 60
 victim_pid=$LAST_STD_PID
 wait_broker_log "event=SESSION_ESTABLISHED client=\"$victim_id\"" 8 || true
-wait_broker_log "subscriptions=interop/will/keepalive-target@qos1" 5 || true
+wait_broker_log "subscriptions=[interop/will/keepalive-target@qos1]" 5 || true
 sleep 0.3
 say "    kill -9 遗嘱发布者 ($victim_id) …"
 std_kill9 "$victim_name" "$victim_pid"
@@ -397,7 +397,7 @@ off_out1="$TMP/offline-first.out"
 std_sub_start "mqtt-lab-offline1-$$" "$off_out1" -i "$off_id" -c -t "interop/offline" -q 1 -W 60
 off_pid=$LAST_STD_PID
 wait_broker_log "event=SESSION_ESTABLISHED client=\"$off_id\"" 8 || true
-wait_broker_log "subscriptions=interop/offline@qos1" 5 || true
+wait_broker_log "subscriptions=[interop/offline@qos1]" 5 || true
 sleep 0.3
 # 异常断开（会话应保留，因为 CleanSession=0）
 std_kill9 "mqtt-lab-offline1-$$" "$off_pid"
@@ -436,7 +436,7 @@ dup_out1="$TMP/dup-first.out"
 std_sub_start "mqtt-lab-dup1-$$" "$dup_out1" -i "$dup_id" -t "interop/dup/topic" -q 1 -W 60
 dup_pid1=$LAST_STD_PID
 wait_broker_log "event=SESSION_ESTABLISHED client=\"$dup_id\"" 8 || true
-wait_broker_log "subscriptions=interop/dup/topic@qos1" 5 || true
+wait_broker_log "subscriptions=[interop/dup/topic@qos1]" 5 || true
 
 dup_out2="$TMP/dup-second.out"
 std_sub_start "mqtt-lab-dup2-$$" "$dup_out2" -i "$dup_id" -t "interop/dup/topic" -q 1 -C 1 -W 15
@@ -469,7 +469,7 @@ big_out1="$TMP/big-our-sub.out"
 our_sub_start "$big_out1" -i "our-big-sub" -t "interop/large/std2ours" -q 1
 big_pid=$LAST_OUR_PID
 wait_broker_log "event=SESSION_ESTABLISHED client=\"our-big-sub\"" 5 || true
-wait_broker_log "subscriptions=interop/large/std2ours@qos1" 5 || true
+wait_broker_log "subscriptions=[interop/large/std2ours@qos1]" 5 || true
 std_pub -t "interop/large/std2ours" -q 1 -s <"$big_file" >/dev/null 2>&1
 big_rc=$?
 got_size=0

@@ -107,7 +107,7 @@ func New(cfg Config) (*App, error) {
 
 	tcp := listeners.NewTCP(listeners.Config{ID: "tcp", Address: cfg.Addr})
 	if err := srv.AddListener(tcp); err != nil {
-		return nil, fmt.Errorf("绑定监听地址 %s 失败: %w", cfg.Addr, err)
+		return nil, fmt.Errorf("注册 listener 失败（地址 %s；实际绑定发生在 Serve）: %w", cfg.Addr, err)
 	}
 	app.Listener = tcp
 	return app, nil

@@ -199,7 +199,7 @@ func TestEventlogIntegrationWithBroker(t *testing.T) {
 		"will_qos=1",
 		"will_retain=true",
 		`event=SUBSCRIBE client="eventlog-demo"`,
-		`subscriptions=eventlog/t@qos1`,
+		`subscriptions=[eventlog/t@qos1]`,
 		`event=SUBSCRIBED client="eventlog-demo"`,
 		`event=PUBLISH_RECV client="eventlog-demo"`,
 		`topic="eventlog/t"`,
