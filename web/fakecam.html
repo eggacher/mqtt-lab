@@ -11,11 +11,11 @@
     <header class="top">
       <div>
         <h1>mqtt-lab · 假摄像头</h1>
-        <div class="sub">开发 / 测试用摄像头端：用 Mac 网页摄像头 + 麦克风扮演手机，按信令协议与网页观看端联调</div>
+        <div class="sub">开发 / 测试用摄像头端：用 Mac 网页摄像头 + 麦克风扮演手机，按信令协议与网页观看端联调（支持 STUN/TURN 与 ICE 诊断）</div>
       </div>
       <nav>
         <a href="index.html">网页观看端 →</a>
-        <span style="color: var(--muted)">文档：docs/webrtc.md</span>
+        <span style="color: var(--muted)">文档：docs/webrtc.md · docs/turn.md</span>
       </nav>
     </header>
 
@@ -42,6 +42,42 @@
       </div>
     </section>
 
+    <section class="card ice-config">
+      <h2 class="panel-title">
+        <span>ICE 服务器配置（STUN / TURN）</span>
+        <span class="hint">本页自己配置的 ICE 服务器；若观看端在 offer 里下发 iceServers 且下面开关打开，本次会话优先用观看端下发的</span>
+      </h2>
+      <div class="ice-config-grid">
+        <div class="field">
+          <label for="stunUrls">STUN 服务器（每行一个）</label>
+          <textarea id="stunUrls" rows="3" spellcheck="false" placeholder="stun:stun.miwifi.com:3478&#10;stun:stun.qq.com:3478"></textarea>
+        </div>
+        <div class="field">
+          <label for="turnUrls">TURN URL（每行一个，可同时写 udp / tcp）</label>
+          <textarea id="turnUrls" rows="3" spellcheck="false" placeholder="turn:turn.example.com:3478?transport=udp&#10;turn:turn.example.com:443?transport=tcp"></textarea>
+        </div>
+        <div class="field">
+          <label for="turnUsername">TURN username</label>
+          <input id="turnUsername" type="text" autocomplete="off" spellcheck="false" placeholder="短期凭据用户名 / 静态用户名">
+          <label for="turnCredential" style="margin-top:6px">TURN credential</label>
+          <input id="turnCredential" type="text" autocomplete="off" spellcheck="false" placeholder="短期凭据密码 / 静态密码">
+        </div>
+      </div>
+      <div class="ice-config-actions">
+        <div class="buttons">
+          <button id="presetNoneBtn" type="button">无（仅 host）</button>
+          <button id="presetCnStunBtn" type="button">国内公共 STUN</button>
+        </div>
+        <div class="switch-row">
+          <label class="switch" for="useOfferIce">
+            <input id="useOfferIce" type="checkbox" checked>
+            <span>使用观看端下发的 ICE 服务器</span>
+          </label>
+          <span class="hint">默认开；offer 带 iceServers 时本次 PC 用它，否则用上面本页配置。配置自动保存到 localStorage。</span>
+        </div>
+      </div>
+    </section>
+
     <div id="banner" class="banner"></div>
 
     <section class="card statusbar">
@@ -58,7 +94,7 @@
           <div id="videoPlaceholder" class="video-placeholder">
             <div style="font-size: 28px">🎥</div>
             <div>直播未开始</div>
-            <div>打开右上角「开始直播」开关，浏览器会请求摄像头与麦克风权限</div>
+            <div>打开上方「开始直播」开关，浏览器会请求摄像头与麦克风权限</div>
           </div>
         </div>
         <div class="video-meta">
@@ -72,7 +108,7 @@
           <h2 class="panel-title">摄像头端行为 <span class="hint">对应信令协议摄像头端 1~4</span></h2>
           <div style="color: var(--muted); font-size: 12.5px; line-height: 1.7">
             ① 打开开关：采集 + 本地预览 + 订阅 <code>webrtc/{camId}/cmd</code>（QoS 1）<br>
-            ② 收到 <code>offer</code>：若已有观看端先发 <code>bye(reason=replaced)</code> 并关旧 PC；新 PC 加视频轨（麦克风开时加音频轨），回答 <code>answer</code> + trickle <code>candidate</code> + <code>state=connecting/connected</code><br>
+            ② 收到 <code>offer</code>：若已有观看端先发 <code>bye(reason=replaced)</code> 并关旧 PC；新 PC 按 <code>offer.iceServers</code>（开关打开时）或本页配置建 PC，加视频轨（麦克风开时加音频轨），回答 <code>answer</code> + trickle <code>candidate</code> + <code>state=connecting/connected</code><br>
             ③ 收到 <code>candidate</code> → <code>addIceCandidate</code>；收到 <code>bye</code> → 关 PC（直播继续等下一个观看端）<br>
             ④ 关闭开关：给当前观看端发 <code>bye</code> → 退订 → 停止采集 → 释放 PC
           </div>
@@ -88,8 +124,34 @@
       </div>
     </div>
 
+    <section class="card diag-card">
+      <h2 class="panel-title">ICE 诊断 <span class="hint">本地/远端候选 · 选中候选对/RTT · 结论 · 状态时间线</span></h2>
+      <div class="diag-top">
+        <div class="diag-conclusion" id="iceConclusion">等待 ICE 连通后判断</div>
+        <div class="diag-note">结论：host + host = 局域网直连；含 srflx/prflx 且无 relay = 打洞直连；任一方 relay = TURN 中继</div>
+      </div>
+      <div class="diag-grid">
+        <div class="diag-block">
+          <div class="diag-title">本地候选（onicecandidate）<span class="count" id="iceLocalCount">0</span></div>
+          <div class="diag-list" id="iceLocalCandidates"></div>
+        </div>
+        <div class="diag-block">
+          <div class="diag-title">远端候选（信令 candidate）<span class="count" id="iceRemoteCount">0</span></div>
+          <div class="diag-list" id="iceRemoteCandidates"></div>
+        </div>
+        <div class="diag-block">
+          <div class="diag-title">选中候选对（getStats candidate-pair）</div>
+          <div class="diag-pair" id="iceSelectedPair">等待 ICE 连通（candidate-pair 尚未选中）</div>
+        </div>
+        <div class="diag-block">
+          <div class="diag-title">ICE 状态时间线 <span class="hint">毫秒时间戳</span></div>
+          <div class="diag-timeline" id="iceTimeline"></div>
+        </div>
+      </div>
+    </section>
+
     <footer class="note">
-      提示：浏览器只在安全上下文开放网页摄像头，请用 <code>http://localhost:8090/fakecam.html</code> 或 <code>127.0.0.1</code> 打开本页（观看端可从局域网 IP 打开）
+      提示：浏览器只在安全上下文开放网页摄像头，请用 <code>http://localhost:8090/fakecam.html</code> 或 <code>127.0.0.1</code> 打开本页（观看端可从局域网 IP 打开）；远程实验与 TURN 部署见 docs/webrtc.md、docs/turn.md、docs/deploy-idc.md
     </footer>
   </div>
 

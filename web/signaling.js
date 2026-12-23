@@ -172,6 +172,362 @@
     return new URLSearchParams(window.location.search).get(name);
   }
 
+  // ---------- ICE 服务器配置（观看端 / 假摄像头共用） ----------
+
+  // 预设：无 / 国内公共 STUN（第三方公共服务，可能不可用；生产/远程实验建议自建 coturn，见 docs/turn.md）
+  var ICE_PRESETS = {
+    none: { stun: "", turn: "" },
+    cn: {
+      stun: "stun:stun.miwifi.com:3478\nstun:stun.qq.com:3478\nstun:stun.chat.bilibili.com:3478",
+      turn: ""
+    }
+  };
+
+  function splitLines(text) {
+    return String(text || "").split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+
+  // 把页面上的 STUN 多行 + TURN 多行 + 用户名/密码组装成 RTCConfiguration.iceServers 形状。
+  function buildIceServers(prefs) {
+    prefs = prefs || {};
+    var servers = [];
+    splitLines(prefs.stunText).forEach(function (url) {
+      servers.push({ urls: url });
+    });
+    var turnUrls = splitLines(prefs.turnUrlsText);
+    if (turnUrls.length) {
+      var entry = { urls: turnUrls };
+      var username = String(prefs.turnUsername || "").trim();
+      var credential = String(prefs.turnCredential || "");
+      if (username !== "") entry.username = username;
+      if (credential !== "") entry.credential = credential;
+      servers.push(entry);
+    }
+    return servers;
+  }
+
+  // 校验/清洗 offer.iceServers（协议补充的可选字段）。
+  // 形状不合法时返回 null；合法数组（包括空数组 []）返回规范化后的副本。
+  function sanitizeIceServers(raw) {
+    if (!Array.isArray(raw)) return null;
+    var out = [];
+    raw.forEach(function (item) {
+      if (!item || typeof item !== "object") return;
+      var urls = item.urls;
+      if (typeof urls === "string") urls = [urls];
+      if (!Array.isArray(urls)) return;
+      urls = urls.filter(function (u) { return typeof u === "string" && u.trim() !== ""; })
+        .map(function (u) { return u.trim(); });
+      if (!urls.length) return;
+      var server = { urls: urls };
+      if (typeof item.username === "string" && item.username !== "") server.username = item.username;
+      if (typeof item.credential === "string" && item.credential !== "") server.credential = item.credential;
+      out.push(server);
+    });
+    return out;
+  }
+
+  function describeIceServers(servers) {
+    if (!servers || !servers.length) return "空（仅 host candidate）";
+    return servers.map(function (s) {
+      var urls = typeof s.urls === "string" ? s.urls : (s.urls || []).join(",");
+      return urls + (s.username ? " [user=" + s.username + "]" : "");
+    }).join("; ");
+  }
+
+  function saveIcePrefs(key, prefs) {
+    try { window.localStorage.setItem(key, JSON.stringify(prefs)); } catch (err) { /* 隐私模式可能禁用 localStorage */ }
+  }
+
+  function loadIcePrefs(key) {
+    try {
+      var raw = window.localStorage.getItem(key);
+      if (!raw) return null;
+      var val = JSON.parse(raw);
+      return (val && typeof val === "object") ? val : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // ---------- ICE 诊断：候选解析 / 结论 / 时间线 / selected candidate-pair ----------
+
+  function joinAddrPort(address, port) {
+    if (address === undefined || address === null || address === "") return "—";
+    var a = String(address);
+    if (a.indexOf(":") >= 0 && a.charAt(0) !== "[") a = "[" + a + "]";
+    if (port === undefined || port === null || port === "") return a;
+    return a + ":" + port;
+  }
+
+  // 解析 SDP candidate 行：
+  // candidate:<foundation> <component> <protocol> <priority> <address> <port> typ <type> [raddr <addr> rport <port> ...]
+  function parseCandidate(candidateStr) {
+    if (typeof candidateStr !== "string") return null;
+    var raw = candidateStr.trim();
+    if (!raw) return null;
+    var m = /^candidate:(\S+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\S+)\s+(\d+)\s+typ\s+(\S+)(.*)$/.exec(raw);
+    if (!m) {
+      m = /^(\S+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\S+)\s+(\d+)\s+typ\s+(\S+)(.*)$/.exec(raw);
+    }
+    if (!m) return null;
+    var parsed = {
+      foundation: m[1],
+      component: m[2],
+      protocol: m[3].toLowerCase(),
+      priority: m[4],
+      address: m[5],
+      port: m[6],
+      type: m[7].toLowerCase(),
+      raddr: null,
+      rport: null,
+      raw: raw
+    };
+    var rest = m[8] || "";
+    var rm = /\braddr\s+(\S+)/.exec(rest);
+    if (rm) parsed.raddr = rm[1];
+    var rp = /\brport\s+(\d+)/.exec(rest);
+    if (rp) parsed.rport = rp[1];
+    return parsed;
+  }
+
+  // 候选文本：类型 地址:端口 协议（有 raddr/rport 时追加显示）
+  function formatParsedCandidate(c) {
+    if (!c) return "";
+    var text = c.type + " " + joinAddrPort(c.address, c.port) + " " + c.protocol;
+    if (c.raddr) {
+      text += "（raddr " + joinAddrPort(c.raddr, c.rport) + "）";
+    }
+    return text;
+  }
+
+  function formatCandidate(candidateStr) {
+    var c = parseCandidate(candidateStr);
+    return c ? formatParsedCandidate(c) : String(candidateStr || "");
+  }
+
+  // getStats 里 local-candidate / remote-candidate 的格式
+  function formatStatsCandidate(c) {
+    if (!c) return "未知";
+    var type = c.candidateType || c.type || "未知";
+    var address = c.address || c.ip || "";
+    var port = (c.port === undefined || c.port === null) ? "" : c.port;
+    var protocol = c.protocol || "—";
+    return type + " " + joinAddrPort(address, port) + " " + protocol;
+  }
+
+  // 三种结论（与 Android 端约定一致）：
+  //   两边都是 host → 局域网直连；含 srflx/prflx 且无 relay → 打洞直连；任一方 relay → TURN 中继。
+  function concludePair(localType, remoteType) {
+    if (!localType || !remoteType) return "等待 ICE 连通后判断";
+    var types = [localType, remoteType];
+    if (types.indexOf("relay") >= 0) return "TURN 中继";
+    if (localType === "host" && remoteType === "host") return "局域网直连";
+    if (types.indexOf("srflx") >= 0 || types.indexOf("prflx") >= 0) return "打洞直连";
+    return "等待 ICE 连通后判断";
+  }
+
+  // 从 pc.getStats() 的 RTCStatsReport 取选中的 candidate-pair（nominated/selected 为真），
+  // 再按 localCandidateId / remoteCandidateId 关联 local-candidate / remote-candidate。
+  function extractSelectedPair(report) {
+    if (!report) return null;
+    var pairs = [];
+    var locals = {};
+    var remotes = {};
+    var transports = [];
+    report.forEach(function (r) {
+      if (!r || !r.type) return;
+      if (r.type === "candidate-pair") pairs.push(r);
+      else if (r.type === "local-candidate") locals[r.id] = r;
+      else if (r.type === "remote-candidate") remotes[r.id] = r;
+      else if (r.type === "transport") transports.push(r);
+    });
+    if (!pairs.length) return null;
+
+    var selected = null;
+    var i;
+    for (i = 0; i < pairs.length; i++) {
+      if (pairs[i].selected === true) { selected = pairs[i]; break; }
+    }
+    if (!selected) {
+      for (i = 0; i < pairs.length; i++) {
+        if (pairs[i].nominated === true && (pairs[i].state === "succeeded" || !pairs[i].state)) {
+          selected = pairs[i];
+          break;
+        }
+      }
+    }
+    if (!selected) {
+      for (i = 0; i < transports.length; i++) {
+        var sid = transports[i].selectedCandidatePairId;
+        if (!sid) continue;
+        for (var j = 0; j < pairs.length; j++) {
+          if (pairs[j].id === sid) { selected = pairs[j]; break; }
+        }
+        if (selected) break;
+      }
+    }
+    if (!selected) {
+      for (i = 0; i < pairs.length; i++) {
+        if (pairs[i].nominated === true) { selected = pairs[i]; break; }
+      }
+    }
+    if (!selected) return null;
+
+    var local = locals[selected.localCandidateId] || null;
+    var remote = remotes[selected.remoteCandidateId] || null;
+    return {
+      localId: selected.localCandidateId || "",
+      remoteId: selected.remoteCandidateId || "",
+      localType: local ? (local.candidateType || "") : "",
+      remoteType: remote ? (remote.candidateType || "") : "",
+      localText: formatStatsCandidate(local),
+      remoteText: formatStatsCandidate(remote),
+      rttMs: (typeof selected.currentRoundTripTime === "number") ? selected.currentRoundTripTime * 1000 : null,
+      bytesSent: selected.bytesSent || 0,
+      bytesReceived: selected.bytesReceived || 0,
+      state: selected.state || "",
+      nominated: !!selected.nominated,
+      selected: !!selected.selected
+    };
+  }
+
+  function formatClockMs() {
+    var d = new Date();
+    return d.toLocaleTimeString("zh-CN", { hour12: false }) + "." + String(d.getMilliseconds()).padStart(3, "0");
+  }
+
+  // 诊断面板：本地候选、远端候选、选中候选对/RTT、结论、ICE 状态时间线。
+  // 观看端与假摄像头传入相同的元素 id，保证两端字段与读法一致。
+  function createIceDiag(opts) {
+    opts = opts || {};
+    var localEl = opts.localEl;
+    var remoteEl = opts.remoteEl;
+    var pairEl = opts.pairEl;
+    var conclusionEl = opts.conclusionEl;
+    var timelineEl = opts.timelineEl;
+    var localCountEl = opts.localCountEl;
+    var remoteCountEl = opts.remoteCountEl;
+    var localSeen = {};
+    var remoteSeen = {};
+    var localCount = 0;
+    var remoteCount = 0;
+    var lastIceState = "";
+
+    function appendCandidate(container, seen, parsed, raw, isLocal) {
+      if (!container) return false;
+      var key = parsed ? parsed.raw : String(raw);
+      if (seen[key]) return false;
+      seen[key] = true;
+      var row = document.createElement("div");
+      row.className = "diag-item";
+      var badge = document.createElement("span");
+      var type = parsed ? parsed.type : "unknown";
+      badge.className = "cand-badge cand-" + type;
+      badge.textContent = type;
+      row.appendChild(badge);
+      var body = document.createElement("span");
+      body.className = "cand-text";
+      if (parsed) {
+        var text = joinAddrPort(parsed.address, parsed.port) + " " + parsed.protocol;
+        if (parsed.raddr) text += " · raddr " + joinAddrPort(parsed.raddr, parsed.rport);
+        body.textContent = text;
+      } else {
+        body.textContent = String(raw).slice(0, 160);
+      }
+      row.appendChild(body);
+      row.title = parsed ? parsed.raw : String(raw);
+      container.appendChild(row);
+      return true;
+    }
+
+    return {
+      reset: function () {
+        localSeen = {};
+        remoteSeen = {};
+        localCount = 0;
+        remoteCount = 0;
+        lastIceState = "";
+        if (localEl) localEl.textContent = "";
+        if (remoteEl) remoteEl.textContent = "";
+        if (localCountEl) localCountEl.textContent = "0";
+        if (remoteCountEl) remoteCountEl.textContent = "0";
+        if (timelineEl) timelineEl.textContent = "";
+        if (pairEl) pairEl.textContent = "等待 ICE 连通（candidate-pair 尚未选中）";
+        if (conclusionEl) {
+          conclusionEl.textContent = "等待 ICE 连通后判断";
+          conclusionEl.className = "diag-conclusion";
+        }
+        this._lastInfo = null;
+      },
+      addLocal: function (candidateStr) {
+        var parsed = parseCandidate(candidateStr);
+        if (appendCandidate(localEl, localSeen, parsed, candidateStr, true)) {
+          localCount++;
+          if (localCountEl) localCountEl.textContent = String(localCount);
+        }
+      },
+      addRemote: function (candidateStr) {
+        var parsed = parseCandidate(candidateStr);
+        if (appendCandidate(remoteEl, remoteSeen, parsed, candidateStr, false)) {
+          remoteCount++;
+          if (remoteCountEl) remoteCountEl.textContent = String(remoteCount);
+        }
+      },
+      recordIceState: function (state) {
+        if (!state || state === lastIceState) return;
+        lastIceState = state;
+        if (!timelineEl) return;
+        var row = document.createElement("div");
+        row.className = "diag-item timeline-item";
+        row.dataset.state = state;
+        var ts = document.createElement("span");
+        ts.className = "ts";
+        ts.textContent = formatClockMs();
+        var value = document.createElement("span");
+        value.className = "state state-" + state;
+        value.textContent = state;
+        row.appendChild(ts);
+        row.appendChild(value);
+        timelineEl.appendChild(row);
+        timelineEl.scrollTop = timelineEl.scrollHeight;
+      },
+      updateSelectedPair: function (info) {
+        if (!info) {
+          if (pairEl) pairEl.textContent = "等待 ICE 连通（candidate-pair 尚未选中）";
+          if (conclusionEl) {
+            conclusionEl.textContent = "等待 ICE 连通后判断";
+            conclusionEl.className = "diag-conclusion";
+          }
+          return;
+        }
+        this._lastInfo = info;
+        if (pairEl) {
+          pairEl.textContent = "";
+          var line1 = document.createElement("div");
+          line1.textContent = "本地：" + info.localText + (info.localId ? "（localCandidateId=" + info.localId + "）" : "");
+          var line2 = document.createElement("div");
+          line2.textContent = "远端：" + info.remoteText + (info.remoteId ? "（remoteCandidateId=" + info.remoteId + "）" : "");
+          var line3 = document.createElement("div");
+          var rtt = (info.rttMs === null || info.rttMs === undefined) ? "—" : info.rttMs.toFixed(1) + " ms";
+          line3.textContent = "RTT：" + rtt + " · bytesSent=" + info.bytesSent + " · bytesReceived=" + info.bytesReceived;
+          pairEl.appendChild(line1);
+          pairEl.appendChild(line2);
+          pairEl.appendChild(line3);
+        }
+        var conclusion = concludePair(info.localType, info.remoteType);
+        if (conclusionEl) {
+          conclusionEl.textContent = conclusion;
+          var cls = "";
+          if (conclusion === "局域网直连") cls = "lan";
+          else if (conclusion === "打洞直连") cls = "p2p";
+          else if (conclusion === "TURN 中继") cls = "relay";
+          conclusionEl.className = "diag-conclusion" + (cls ? " " + cls : "");
+        }
+      }
+    };
+  }
+
   window.LabSignal = {
     CAM_ID_RE: CAM_ID_RE,
     DEFAULT_WS_PORT: DEFAULT_WS_PORT,
@@ -187,6 +543,20 @@
     publishSignal: publishSignal,
     setStatus: setStatus,
     setBanner: setBanner,
-    urlParam: urlParam
+    urlParam: urlParam,
+    ICE_PRESETS: ICE_PRESETS,
+    buildIceServers: buildIceServers,
+    sanitizeIceServers: sanitizeIceServers,
+    describeIceServers: describeIceServers,
+    saveIcePrefs: saveIcePrefs,
+    loadIcePrefs: loadIcePrefs,
+    parseCandidate: parseCandidate,
+    formatCandidate: formatCandidate,
+    formatParsedCandidate: formatParsedCandidate,
+    formatStatsCandidate: formatStatsCandidate,
+    concludePair: concludePair,
+    extractSelectedPair: extractSelectedPair,
+    createIceDiag: createIceDiag,
+    joinAddrPort: joinAddrPort
   };
 })();

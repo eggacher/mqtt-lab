@@ -163,6 +163,20 @@ sequenceDiagram
     end
 ```
 
+### 2.2 可选扩展：offer.iceServers（向后兼容，两端逐字一致）
+
+`offer` 消息新增**可选**字段 `iceServers`，形状与 WebRTC `RTCConfiguration.iceServers` 相同，用于"观看端/业务服务器下发 STUN/TURN（含短期 TURN 凭据）"这种真实产品的做法：
+
+```json
+{"v":1,"type":"offer","from":"<viewerId>","sdp":"<SDP 原文>",
+ "iceServers":[{"urls":"stun:stun.example.com:3478"},
+               {"urls":["turn:turn.example.com:3478?transport=udp","turn:turn.example.com:443?transport=tcp"],"username":"u","credential":"p"}]}
+```
+
+- 观看端：始终用自己页面上配置的 ICE 服务器建 PC；发 offer 时把这份配置放进 `iceServers`（可在页面上勾选"是否随 offer 下发"）。
+- 摄像头端：offer 带 `iceServers` 且 App 的开关「使用观看端下发的 ICE 服务器」为开 → 本次会话的 PC 用它；否则用 App 里自己配置的。
+- 没有这个字段时行为与现在完全一致（v 仍为 1，老客户端忽略即可）。
+
 ---
 
 ## 3. broker：WebSocket 监听怎么接的
@@ -234,19 +248,165 @@ WebRTC 的 ICE 会收集多种 candidate：
 把各自网卡的 `host` candidate 发给对方，ICE 做连通性检查后就能选出一对可用的 UDP 地址。
 所以：
 
-- 观看端预留了「可选 STUN」输入框，**默认空**；留空时 `RTCPeerConnection({iceServers: []})`，
-  只会收集 host candidate（本次实测候选里能看到 `192.168.2.16` 的 host UDP/TCP，以及一个
-  VPN/utun 的 `198.18.0.1` host UDP；ICE 最终选中局域网地址，视频 `packetsLost=0`）。
-- `fakecam` 摄像头端同样固定 `iceServers: []`。
+- **默认 ICE 配置为空**（`RTCPeerConnection({iceServers: []})`），只收集 host candidate；
+  同一 Wi-Fi 下媒体 P2P 直连，不需要 STUN/TURN，也不依赖公网。
+- 网页观看端与假摄像头现在都提供 **ICE 服务器配置区**（STUN/TURN 多行 + username/credential + 预设按钮，保存 localStorage）；
+  配置了 STUN/TURN 就会额外收集 `srflx`/`relay` 候选，同时观看端可通过可选字段 `offer.iceServers` 把这份配置下发给摄像头端。
+  远程实验的 NAT/STUN/TURN 原理、诊断面板读法见第 5 章。
 - 如果路由器开了「AP 隔离 / 客户端隔离」，两台设备即使同网段也互相发不了 UDP，
-  **加 STUN 也救不了**（STUN 只帮你发现公网地址，不能绕过 AP 隔离）；跨网络远距离观看才需要
-  公网 STUN/TURN 或 VPN/中继。
-- 少数浏览器会给 host candidate 做 mDNS 混淆（`xxx.local`），同一局域网内仍可解析；实测 Chrome
-  直接给出了 `192.168.2.16` 的 host candidate。
+  **加 STUN 也救不了**（STUN 只帮你发现公网地址，不能绕过 AP 隔离）；这种情况只能改用 TURN 中继或关掉 AP 隔离。
+- 少数浏览器会给 host candidate 做 mDNS 混淆（`xxx.local`），同一局域网内仍可解析；诊断面板会如实显示候选类型
+  （`host`/`srflx`/`prflx`/`relay`）和选中候选对，避免「以为在打洞其实是局域网」或反之。
 
 ---
 
-## 5. 运行步骤（三个终端）
+## 5. 远程 P2P：NAT 穿透
+
+前四章是同一 Wi-Fi 的局域网实验（默认 `iceServers: []`，只靠 host candidate 直连）。
+当手机切 4G、电脑在另一个网络时，就需要面对 **NAT**：本章解释 NAT、STUN、TURN、ICE 的关系，
+以及怎么用网页观看端 / fakecam 的「ICE 配置 + 诊断面板」和 `webrtcprobe` 亲眼看到候选对、RTT 与「直连还是中继」。
+
+### 5.1 STUN / TURN / ICE 的角色
+
+| 角色 | 是什么 | 在打洞里的作用 |
+|---|---|---|
+| **STUN** | 轻量 UDP 服务（默认 3478/udp），回显「你从公网看是什么 IP:端口」 | 客户端向 STUN 发 Binding 请求，得到一个 `srflx`（server reflexive）候选：NAT 为自己分配的公网映射地址。STUN 本身**不转发**任何媒体 |
+| **TURN** | 公网中继服务器（Allocate + Permission + ChannelBind，默认 3478/udp/tcp、TLS 5349/443） | 当打洞失败（对称 NAT、UDP 被封等）时，客户端向 TURN 申请一个 `relay` 地址，双方把媒体发给 TURN 由它转发。消耗服务器带宽，是可靠性的最后保障 |
+| **ICE** | 浏览器/手机会话里的候选收集、交换、配对、连通性检查与提名协议 | 把 host / srflx / prflx / relay 候选两两配对，用 STUN Binding 做连通性检查，选出 `candidate-pair`（`nominated`/`selected`）承载媒体 |
+
+一次典型的连接过程：
+
+1. 两端各自向本机网卡收集 `host`；如果配置了 STUN，再向 STUN 问一个 `srflx`；如果配置了 TURN，再向 TURN 申请 `relay`；
+2. 通过 **MQTT 信令**（`offer` / `answer` / `candidate`）把各自的候选列表发给对方（SDP 里的 `c=`/`a=candidate` 或 trickle 的 `candidate` 消息）；
+3. ICE 对候选对做连通性检查：只要有一对能双向收到 STUN Binding 响应，就 `succeeded` → 被提名 `nominated` → 成为选中候选对；
+4. 媒体（DTLS-SRTP 加密的 RTP）直接发到选中的候选地址。选中的是 host/srflx ⇒ P2P 直连；选中的是 relay ⇒ 流量走 TURN 中继。
+
+**为什么信令必须在双方都能到达的公网？**
+WebRTC 只规定媒体可以 P2P，但「对方在哪里、用什么密钥、有哪些候选」必须先通过信令交换。
+手机在 4G、电脑在另一个 Wi-Fi 时，两端都必须能连到同一个公网 broker（或者各自能连到中继/信令服务器）：
+
+- 手机 App/TCP 连 IDC 公网 `:1883`（或 nginx 的 `:8883` TLS 直通），浏览器连 `wss://域名/mqtt`（443，反代到 mqttd 的 `:8086`）；
+- 如果 broker 只在 Mac 的 `192.168.2.16` 上，4G 手机根本连不上信令，媒体再怎么打洞也没有意义；
+- 信令本身流量很小（SDP 几 KB + 若干 candidate），媒体不走 broker；但 TURN 的**短期凭据（username/credential）** 也常通过信令（`offer.iceServers`）下发，所以信令通道要加 TLS/WSS 和认证，不能让公网匿名乱发 offer/占用 TURN。
+
+### 5.2 NAT 四种类型与打洞原理
+
+NAT（家用路由器/运营商 CGNAT）做的是「内网 IP:端口 ↔ 公网 IP:端口」的映射。按外部主机能否主动向映射发 UDP、以及映射是否按目的地址变化，分为四类：
+
+| 类型 | 映射规则 | 外部入站过滤 | 打洞难度 |
+|---|---|---|---|
+| **Full Cone（全锥形）** | 内网地址固定映射到一个公网端口，任何外部地址都可往这个映射发包 | 只要内网先发包建立映射，外部任意 IP 都能进 | 最容易：STUN 拿到 srflx 后，对方直接往该地址发包即可 |
+| **Restricted Cone（受限锥形）** | 同一个内网地址映射到同一个公网端口（不随目的变化） | 只允许**内网曾经主动发过包的 IP** 进来（端口任意） | 容易：双方各向对方公网 IP 发包打洞即可 |
+| **Port Restricted Cone（端口受限锥形）** | 映射不随目的地址变化 | 只允许**内网曾发过包的 IP:端口**进来 | 中等：需要双方几乎同时互发，或依赖 STUN 预测端口；常见于家用路由器 |
+| **Symmetric（对称型）** | 每访问一个**不同的外部目的**，NAT 分配一个新的公网端口（映射随目的变化） | 严格按 IP:端口过滤 | 最困难：STUN 服务器看到的公网端口 ≠ 对端看到的端口，经典「端口预测」成功率低；经常只能走 TURN 中继 |
+
+**打洞（UDP hole punching）原理**（以两个 Port Restricted Cone 为例）：
+
+1. A 和 B 分别向 STUN 查询，得到各自的公网 `IP:Port`（srflx）；
+2. 通过信令交换 srflx 后，A 向 B 的公网映射发包、B 同时向 A 的发包；
+3. A 的第一个包会在自己的 NAT 上打一个「允许 B 的 IP:端口 进入」的洞，B 的包同理；
+4. 后续双方就能直接收到对方的 UDP 包，媒体走 P2P（STUN Binding 检查也是同样的包）；
+5. 如果任一方是对称 NAT，它对 STUN 和对对端使用的是不同公网端口，对方按 srflx 发包会被丢弃；这种情况下直连可能失败，可通过 TURN 的 relay candidate 中继。
+
+> 补充：`prflx`（peer reflexive）不是从 STUN 得到的，而是 ICE 连通性检查中「从对端收到的包的源地址」发现的候选
+> （例如浏览器用 mDNS 混淆了 host、或 NAT 映射与预期不同时，会以 prflx 出现在 `getStats` 里）。它是直连的一种，
+> 但按我们的三分类规则（含 srflx/prflx 且无 relay）归入「打洞直连」。
+
+### 5.3 candidate 类型与诊断面板读法（两端字段一致）
+
+| candidate 类型 | 来源 | 含义 / 读法 |
+|---|---|---|
+| `host` | 本机网卡 | 局域网直连用；浏览器隐私保护下可能显示为 `xxx.local`（mDNS），仍是同一个局域网地址 |
+| `srflx` | STUN | 你的 NAT 分配的公网映射；跨网时靠它让对方来打洞；列表里会附带 `raddr/rport` 显示「从哪个本地地址映射出去」 |
+| `prflx` | ICE 连通性检查 | 对端从收到的包源地址发现的「对端映射」，可能说明对端 host 被混淆或 NAT 映射变化 |
+| `relay` | TURN | 中继地址；出现 relay 且被选中就意味着媒体走 TURN，消耗中继带宽 |
+
+网页观看端 `index.html` 与假摄像头 `fakecam.html` 现在都有：
+
+1. **ICE 服务器配置区**
+   - STUN 多行（每行一个 `stun:host:port`）；
+   - TURN URL 多行（每行一个 `turn:host:port?transport=udp` / `transport=tcp` / `turns:...`），加上 username / credential；
+   - 「随 offer 下发 iceServers」开关（观看端，默认开）：观看端始终用本页配置建 PC，发 `offer` 时把 `iceServers` 放进 `offer.iceServers`；
+   - 假摄像头端对应「使用观看端下发的 ICE 服务器」开关（默认开）：`offer` 带 `iceServers` 且开关开 → 本次 PC 用观看端下发的；否则用本页配置；
+   - 预设按钮「无（仅 host）」/「国内公共 STUN」；配置自动保存到 `localStorage`（`mqttlab.ice.viewer.v1` / `mqttlab.ice.fakecam.v1`）；旧的 `?stun=...` 参数仍兼容。
+2. **ICE 诊断面板**（两端都有相同字段）
+   - **本地候选**：来自 `onIceCandidate`，每条显示 `类型 地址:端口 协议`（如 `host 192.168.2.16:53229 udp`、`srflx 203.0.113.5:40142 udp · raddr 192.168.2.16:53229`）。
+   - **远端候选**：来自信令 `candidate`，格式相同（解析 `typ=`、`raddr/rport`）。
+   - **选中候选对**：每 2 秒从 `pc.getStats()` 找 `candidate-pair`（`selected`/`nominated` 为真），取
+     `localCandidateId` / `remoteCandidateId` / `currentRoundTripTime` / `bytesSent` / `bytesReceived`，
+     再查 `local-candidate` / `remote-candidate` 得到类型、地址、端口、协议；面板显示 RTT（ms）与收发字节。
+   - **结论**（三选一，与 Android 端约定一致）：
+     - 双方都是 `host` ⇒ **局域网直连**
+     - 含 `srflx` 或 `prflx` 且没有 `relay` ⇒ **打洞直连**
+     - 任一方是 `relay` ⇒ **TURN 中继**
+   - **ICE 状态时间线**：`new → checking → connected/failed/...`，带毫秒时间戳（如 `22:36:06.865 new`、`22:36:06.892 checking`、`22:36:06.896 connected`）。
+
+**读法**：
+
+- 局域网测试时，配置 STUN 只是验证「STUN 能返回 srflx」；如果选中候选对是 `host ↔ host`，结论仍应是「局域网直连」，不要被列表里的 srflx 干扰。
+- 远程实验时，如果结论是「打洞直连」且选中的候选对不含 relay，说明 STUN + 打洞成功；若选中 `relay` 或结论「TURN 中继」，说明打洞失败/被策略强制走中继，去查双方 NAT 类型、UDP 是否被封、TURN 是否配置正确。
+- 若只有 host、连不上：检查两端是否同一网段 / AP 隔离 / 防火墙；若只有 srflx 但没有选中且超时：可能对称 NAT 或 UDP 被运营商拦截，需要 TURN（含 `turns:...:443`）。
+
+**`webrtcprobe` 也支持同样的 ICE 实验**：
+
+```bash
+# 单个/多个 STUN（逗号分隔）
+./bin/webrtcprobe -h 127.0.0.1:1883 -cam phone -dur 5s -stun stun:stun.example.com:3478,stun:stun.qq.com:3478
+
+# 带 TURN（turn:user:pass@host:port；也支持 turns: 与不带 scheme）
+./bin/webrtcprobe -h 127.0.0.1:1883 -cam phone -turn turn:lab:labturnpass@turn.example.com:3478
+
+# 直接给 RTCConfiguration.iceServers 形状的 JSON（优先于 -stun/-turn）
+./bin/webrtcprobe -h 127.0.0.1:1883 \
+  -ice-servers-json '[{"urls":"stun:stun.example.com:3478"},{"urls":["turn:turn.example.com:3478?transport=udp","turn:turn.example.com:443?transport=tcp"],"username":"u","credential":"p"}]'
+```
+
+结果中会额外打印：本地候选列表、远端候选列表、ICE 状态时间线、选中候选对（local/remote id、类型、地址、RTT、bytesSent/bytesReceived、state/nominated/selected）和结论（局域网直连 / 打洞直连 / TURN 中继）。
+实测输出示例（同机 + 本地 coturn 作为 STUN，局域网直连）：
+
+```text
+本地候选（3）    : host 192.168.2.16:61982 udp ; host 198.18.0.1:64913 udp ; srflx 169.254.169.254:63381 udp（raddr 0.0.0.0:9）
+远端候选（2）    : host 198.18.0.1:54031 udp ; host 192.168.2.16:53306 udp
+ICE 状态时间线     : 22:37:29.699 checking → 22:37:29.708 connected
+选中候选对         : local=host 192.168.2.16:61982 udp ↔ remote=host 192.168.2.16:53306 udp state=succeeded nominated=true
+选中候选对 RTT     : 0.5 ms · bytesSent=2833 · bytesReceived=203401
+结论               : 局域网直连
+```
+
+### 5.4 典型成功率与国内运营商 CGNAT 的坑
+
+以下是**经验范围**（具体取决于路由器/NAT 实现、防火墙、运营商和是否双栈 IPv6，不是保证值）：
+
+| 双方 NAT 组合 | 仅 STUN 打洞成功率（大致） | 说明 |
+|---|---|---|
+| 同一 Wi-Fi（无 NAT） | 通常很高 | host candidate 直连（本章范围） |
+| Full Cone + 任意 | 通常较高 | 最容易打洞 |
+| Restricted/Port Restricted 之间 | 视过滤策略而定 | 同时互发即可，家用路由器常见 |
+| 任一方 Symmetric | 通常较低 | 通常需要 TURN 中继 |
+| 双方均 Symmetric / 运营商 CGNAT | 很低 | 直接走 TURN 更现实 |
+
+国内运营商/现场环境的常见坑：
+
+- **运营商 CGNAT（Carrier-Grade NAT）**：4G/5G 手机和很多宽带用户拿到的不是公网 IPv4，而是 `100.64.0.0/10` 之类的共享地址；
+  NAT 常常是对称型或端口受限，且大量用户共享公网 IP。部分网络的映射会随目标变化，打洞可能失败。
+- **双重 NAT**：光猫路由 + 自己路由器两层 NAT，家用路由器再接一层；打洞难度上升，且 IPv6 可能被光猫防火墙拦截。
+- **UDP 被限制**：部分公司/校园/酒店 Wi-Fi 只允许 TCP 443；TURN 要准备 `turns:域名:443?transport=tcp`（或 TURN over TLS），这也是后面 `docs/turn.md` 讲 TLS/443 的原因。
+- **公共 STUN 不可靠**：公共 STUN 可能限速、下线、DNS 污染或返回异常映射；远程实验建议用自己 IDC 上的 coturn 同时提供 STUN/TURN，页面预设的「国内公共 STUN」只作临时测试。
+- **AP 隔离 / 路由器客户端隔离**：同一 Wi-Fi 也互相不通，STUN/TURN 也救不了局域网直连（但走 TURN 中继可以）。
+- **浏览器 mDNS / 隐私保护**：会隐藏 host 真实 IP（出现 `xxx.local`），可能让对端以 `prflx` 命中；诊断面板里看到 `prflx` 不等于「打洞」，要结合候选来源与结论看。
+- **时间同步 / 临时凭据**：如果用 TURN REST API 短期凭据（`static-auth-secret` + `timestamp:username`），服务器与签发端时钟偏差过大会导致 401；静态用户（`lt-cred-mech`）只适合实验。
+- **不要用公开 TURN 做生产**：会被滥用、限速或随时关闭；自己部署 coturn 并配置 `denied-peer-ip` 内网段、强密码/短期凭据。
+
+### 5.5 部署与验证入口
+
+- TURN（coturn）Docker 部署、端口/防火墙、TLS/turns 443、Trickle ICE 与 `turnutils_uclient` 验证：见 [`docs/turn.md`](turn.md) 和 [`deploy/turnserver.conf`](../deploy/turnserver.conf)。
+- IDC 上 mqttd + coturn + nginx 443 `/mqtt` → wss、可选 8883 TLS 直通、防火墙清单：见 [`docs/deploy-idc.md`](deploy-idc.md)、[`deploy/docker-compose.yml`](../deploy/docker-compose.yml)、[`deploy/nginx-mqtt.conf`](../deploy/nginx-mqtt.conf)。
+
+**本地验证**：Mac Docker Desktop 上复用 mqttd（WS 8088）和 coturn（3478），Chrome 使用 canvas 生成的测试视频，观看端和 fakecam 配置 `stun:192.168.2.16:3478`。观看端收集到 host 和 srflx，双方选中 host 候选对，面板显示「局域网直连」、RTT、字节数和 ICE 时间线：[观看端截图](webrtc/p2p-viewer-diagnostics.png)。Trickle ICE 获得 relay 候选：[TURN allocation 截图](webrtc/turn-allocation.png)。Docker Desktop 的网络出口与真实公网环境不同，本机获得 relay 只证明 TURN allocation 成功；请在两台不同网络设备上继续验证中继地址、端口与媒体连通性。
+
+---
+
+## 6. 运行步骤（三个终端）
 
 先构建：
 
@@ -320,7 +480,7 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 | `ws` | `ws://<页面所在主机>:8086` | 可填 `ws://192.168.2.16:8086`，或带 `/mqtt` 路径（mochi 任意路径都接受） |
 | `cam` | `phone` | camId，必须匹配 `[a-z0-9-]{1,32}` |
 | `auto` | 空 | `auto=1` 或 `auto=true` 时打开即点「开始观看」 |
-| `stun` | 空 | 可选 STUN，例如 `stun:stun.l.google.com:19302`；局域网留空 |
+| `stun` | 空 | 旧版兼容参数：可填一个/多个（逗号或换行分隔）STUN 地址，会填入页面 STUN 多行框；完整 STUN/TURN 配置在页面「ICE 服务器配置」区，自动保存到 localStorage |
 
 `fakecam.html` 额外支持同样的 `ws` / `cam` / `auto=1`，以及 `mic=0`（初始关闭麦克风）。
 打开 `http://192.168.2.16:8090/index.html?...` 时 Go 的 `http.FileServer` 会 301 到 `/?...`（保留查询参数），
@@ -330,7 +490,7 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 
 - **观看端**：MQTT 状态、PC 连接状态、摄像头 `state`、viewerId；`<video>` 播放；每 2 秒
   `pc.getStats()` 刷新 `framesReceived` / `framesDecoded` / 帧率 / 分辨率 / `packetsLost` / `bytesReceived`；
-  日志面板显示 TX/RX 信令（SDP 截断）。
+  日志面板显示 TX/RX 信令（SDP 截断）；新增 ICE 服务器配置区与 ICE 诊断面板（见第 5 章）。
 - **假摄像头**：开始直播 / 麦克风开关；本地预览（muted）；MQTT / PC / 当前观看端 / 本地轨道状态；
   信令日志。摄像头端 `from` 固定用 camId；所有 `answer`/`candidate`/`state`/`bye` 发到 `webrtc/{camId}/event`。
 - 浏览器自动播放策略：手动点「开始观看」有用户手势，可带声音直接播放；`?auto=1` 没有手势时
@@ -338,12 +498,12 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 
 ---
 
-## 6. 本机验证记录（附证据）
+## 7. 本机验证记录（附证据）
 
 日期：2026-12-23；机器：Apple M1 Mac（macOS），局域网 IP `192.168.2.16`，Go 1.26.3，Chrome 159.0.8154.113。
 构建均为当前分支现场 `go build -o bin/mqttd ./cmd/mqttd`、`go build -o bin/weblab ./cmd/weblab`。
 
-### 6.1 环境说明（验证时的实际情况；默认端口已在评审后改为 `:8086`）
+### 8.1 环境说明（验证时的实际情况；默认端口已在评审后改为 `:8086`）
 
 1. **端口**：验证当时本机默认 WS 端口被一个无关的 Node/Expo 开发服务器占用（同时 8083 也被占），
    `:1883` 也已有另一个旧 `mqttd` 进程在监听；评审后默认端口已改为 `:8086`（本机确认空闲）。
@@ -353,7 +513,7 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
    open "http://localhost:8090/fakecam.html?ws=ws://localhost:18084&cam=phone&auto=1"
    open "http://192.168.2.16:8090/index.html?ws=ws://192.168.2.16:18084&cam=phone&auto=1"
    ```
-   代码里 `mqttd -ws-addr` 默认是 `:8086`、`-addr` 默认 `:1883`；端口空闲时按第 5 节命令即可，
+   代码里 `mqttd -ws-addr` 默认是 `:8086`、`-addr` 默认 `:1883`；端口空闲时按第 6 节命令即可，
    不需要 `?ws=`。`weblab` 仍按默认 `-addr :8090 -dir ./web` 运行，启动输出现实为 `192.168.2.16`。
 2. **摄像头设备**：这台 Mac 的 AVFoundation 没有暴露物理摄像头/麦克风（`system_profiler SPCameraDataType`
    无输出，`ffmpeg -f avfoundation -list_devices true -i ""` 只列出 `[0] Capture screen 0` 和音频设备），
@@ -372,12 +532,12 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
    （设备 label 显示 `/tmp/fakecam-720p.y4m`，本地轨道 1280×720 · 30 fps · video=1 · audio=1）。
    在有物理摄像头的 Mac 上，去掉 `--use-fake-*` 三个 flag、正常打开 `fakecam.html` 并允许摄像头/麦克风权限即可，
    页面和代码不需要改动；**本次未能验证真实物理摄像头画面（设备不存在）**。
-   真实摄像头（手机后摄/前摄 + 麦克风）与网页观看端的联调见第 7 节「真机联调（浏览器 ↔ 手机）」。
+   真实摄像头（手机后摄/前摄 + 麦克风）与网页观看端的联调见第 8 节「真机联调（浏览器 ↔ 手机）」。
 3. **截图方式**：本机 `screencapture -x` 直接由当前进程调用会报 `could not create image from display`
    （屏幕录制权限问题），所以通过 Terminal 执行 `screencapture -x`（Terminal 有屏幕录制权限）截全屏，
    仍是用 `open` 打开 Chrome 页面后截的 Mac 屏幕。
 
-### 6.2 验证结果
+### 8.2 验证结果
 
 | # | 验证项 | 结果 | 关键证据 |
 |---|---|---|---|
@@ -391,7 +551,7 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 | 8 | Paho 通过 `ws://` 连 broker 并 pub/sub（单测） | **PASS** | `go test -race ./internal/brokerapp -run TestWebsocketPahoPubSub -v`；见下方测试输出 |
 | 9 | 全仓检查 | **PASS** | `gofmt -l .` 为空；`go vet ./...` 通过；`go test -race ./...` 全绿（见提交前本地输出） |
 
-### 6.3 截图证据（`screencapture -x`，均 < 1MB）
+### 8.3 截图证据（`screencapture -x`，均 < 1MB）
 
 1. `docs/webrtc/01-fakecam.png`（621 KB）：假摄像头已直播，本地预览 1280×720@30fps，状态栏
    `MQTT: 已连接 / PC: 已连接 / 观看端: 6a828852 / 本地轨道: 1280×720 · 30 fps · video=1 · audio=1（麦克风开）`，
@@ -410,7 +570,7 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 
 ![第二个观看端打开后，第一个收到 bye reason=replaced 并显示“已被新观看端替换”](webrtc/03-replaced.png)
 
-### 6.4 `mqttd -debug` eventlog 摘录
+### 8.4 `mqttd -debug` eventlog 摘录
 
 启动日志（证明 WS listener 已挂上）：
 
@@ -461,7 +621,7 @@ time=2026-12-23T17:13:22.129+08:00 level=INFO msg="attached listener" id=ws prot
 - `fakecam-phone-48fe` / `viewer-phone-6a828852` 的 `CONNECT` 后面紧跟各自的 `SUBSCRIBE`（cmd / event，均 QoS 1），
   浏览器客户端断开时 `DISCONNECT error="websocket: close 1005 (no status)"`，证明走的是 WebSocket listener。
 
-### 6.5 自动化测试输出
+### 8.5 自动化测试输出
 
 ```
 $ go test -race ./internal/brokerapp -run TestWebsocketPahoPubSub -v
@@ -478,12 +638,12 @@ ok      github.com/eggacher/mqtt-lab/internal/brokerapp
 
 ---
 
-## 7. 真机联调（浏览器 ↔ 手机）
+## 8. 真机联调（浏览器 ↔ 手机）
 
 日期：2026-12-23。手机 OnePlus PHK110（`c0857d8`，Android 16 / SDK 36，Wi-Fi `192.168.2.15`），Mac `192.168.2.16`（同一 Wi-Fi）。
 两端都是 main 上的代码（PR #4 的网页观看端 + PR #5 的 Android 直播页，main = `a175c06`），**联调过程中没有改业务代码**就跑通了全部 8 项。
 
-### 7.1 环境与端口（避开 owner 占用 `:1883` 的 mqttd）
+### 8.1 环境与端口（避开 owner 占用 `:1883` 的 mqttd）
 
 本机 `:1883` 一直是 owner 自己起的 mqttd（`pid 31178`），本次全程不动它，另起一个 `:18830` + `:8086` 的实例：
 
@@ -509,20 +669,20 @@ open 'http://127.0.0.1:8090/?ws=ws://192.168.2.16:8086&cam=phone'
 > 浏览器是用带 `--remote-debugging-port` 的独立 profile 启动的（`/tmp/chrome-webrtc-phone`、`/tmp/chrome-webrtc-phone2`），
 > 用 CDP 脚本点按钮 / 读 DOM / 读 `getStats()`，页面代码没有改动；两个观看端用不同 profile 是为了让 mqtt.js 的 `clientId=viewer-phone-<viewerId>` 不撞车。
 
-### 7.2 8 项验证结果
+### 8.2 8 项验证结果
 
 | # | 操作 | 结果 | 证据 |
 |---|---|---|---|
-| 1 | App 直播页打开开关；再点网页「开始观看」 | **PASS**：App 订阅 `webrtc/phone/cmd@qos1`（SUBACK reason_codes=[1]）；`mqttd -debug` 看到手机 TCP `CONNECT`（`192.168.2.15:45332`）与浏览器 WS `CONNECT`（`viewer-phone-17af50c8`，`192.168.2.16:49902`）+ 订阅 `webrtc/phone/event@qos1` + 发 `offer` | 7.4 的 eventlog 摘录；`docs/webrtc/phone-05-phone-subscription.png` |
+| 1 | App 直播页打开开关；再点网页「开始观看」 | **PASS**：App 订阅 `webrtc/phone/cmd@qos1`（SUBACK reason_codes=[1]）；`mqttd -debug` 看到手机 TCP `CONNECT`（`192.168.2.15:45332`）与浏览器 WS `CONNECT`（`viewer-phone-17af50c8`，`192.168.2.16:49902`）+ 订阅 `webrtc/phone/event@qos1` + 发 `offer` | 8.4 的 eventlog 摘录；`docs/webrtc/phone-05-phone-subscription.png` |
 | 2 | 网页点「开始观看」→ 收到 answer / candidate → 出画面 | **PASS**：日志依次 `TX offer` → `RX answer` → `ontrack video` → `RX candidate` → `addIceCandidate 成功` → `ICE connected` → `PC connected` → `state=connected`；`getStats`：`640×360 / 30 fps / packetsLost 6 / framesReceived 2056`（刚连上时 270×480，带宽爬升后 640×360）；**点按钮 → 出第一帧 0.47–0.69 s**（四次：545 / 494 / 691 / 470 ms，其中 ICE 连通 250–514 ms，详见 7.5） | `docs/webrtc/phone-02-viewer.png`、`docs/webrtc/phone-01-phone-live.png`；7.4 日志与 7.5 时延表 |
-| 3 | App 先开麦克风（`RECORD_AUDIO` 已授权）再开播 → 网页有声音 | **PASS**：App `音频轨道已创建（enabled=true）`、`直播已开始 … mic=true`；网页 `ontrack audio`、`audioTracks=audio:live`；audio inbound `packetsReceived=706 bytesReceived=26986 totalAudioEnergy=0.000248… totalSamplesDuration=11.43s`（后续 48 s 时 `2421 包 / 97791 B / energy=0.00688`）；`<video muted=false>` 且未被浏览器拦截 | 7.5 的 audio getStats 摘录；`docs/webrtc/phone-01-phone-live.png`（手机端「含麦克风 / 麦克风开」） |
+| 3 | App 先开麦克风（`RECORD_AUDIO` 已授权）再开播 → 网页有声音 | **PASS**：App `音频轨道已创建（enabled=true）`、`直播已开始 … mic=true`；网页 `ontrack audio`、`audioTracks=audio:live`；audio inbound `packetsReceived=706 bytesReceived=26986 totalAudioEnergy=0.000248… totalSamplesDuration=11.43s`（后续 48 s 时 `2421 包 / 97791 B / energy=0.00688`）；`<video muted=false>` 且未被浏览器拦截 | 8.5 的 audio getStats 摘录；`docs/webrtc/phone-01-phone-live.png`（手机端「含麦克风 / 麦克风开」） |
 | 4 | App 观看中点「切换到前置摄像头」 | **PASS**：App `切换摄像头完成：front=true`；网页不断流（`framesReceived 2262→3484`，30 fps，分辨率升到 960×540，`packetsLost 6→48`：切换瞬间相机重开丢了几帧，没有断开/重协商） | `docs/webrtc/phone-02-viewer.png`（前摄画面是 Mac 屏幕的“自拍”） |
 | 5 | 网页点「挂断」→ App 回等待；再点「开始观看」 | **PASS**：网页 `用户点击挂断` → `TX bye reason=user_hangup` → `bye 已发布（QoS 1）` → 退订/断开；App 提示 `观看端已挂断（user_hangup），等待新的 offer…`；再点「开始观看」新 viewer `6dc7da15` 连接成功（出首帧 545 ms） | 7.4 日志；7.5 时延表 |
 | 6 | 开第二个观看页（另一个 Chrome profile） | **PASS**：第一个 viewer `b5df4ca2` 横幅「已被新观看端替换」+ `RX bye … reason=replaced` + 退订/断开；App `观看端替换：向旧观看端 b5df4ca2 发送 bye(replaced)`；第二个 viewer `7e37f268` 691 ms 出首帧（1280×720 / 30 fps） | `docs/webrtc/phone-03-replaced.png`（左：旧观看端；右：新观看端播放中） |
 | 7 | App 关「开始直播」开关 | **PASS**：第二个观看页横幅「摄像头端结束了会话（reason=stopped）」+ `RX bye … reason=stopped` + 退订/断开；App 回到 `Disconnected · 空闲`、`已关闭直播（已退订 webrtc/phone/cmd）` | `docs/webrtc/phone-04-stopped.png` |
 | 8 | App 切后台 10 秒再回来 | **PASS**：App `切后台：已暂停相机采集（PeerConnection 保持）`（18:10:41.107）→ `回前台：已恢复相机采集`（18:10:50.296）；网页 `PC: 已连接` 保持、无 banner，`framesReceived 531→721`、`30 fps`、`960×540`、`packetsLost 0`、audio `bytesReceived 36274→66567`（音频在后台没停） | 7.4 日志 + 7.5 stats |
 
-### 7.3 截图（`screencapture -x` 与 `adb exec-out screencap`，均 < 1MB）
+### 8.3 截图（`screencapture -x` 与 `adb exec-out screencap`，均 < 1MB）
 
 1. `docs/webrtc/phone-01-phone-live.png`（766 KB，手机截屏）：手机直播页 `Connected · 观看中 时长 01:02`，
    `viewerId=ee47482b · camId=phone · 含麦克风`，前摄本地预览，开始直播 / 麦克风开关都开着，
@@ -548,7 +708,7 @@ open 'http://127.0.0.1:8090/?ws=ws://192.168.2.16:8086&cam=phone'
 
 ![手机 App「订阅」页里的 webrtc/phone/cmd（SUBACK 授予 QoS 1）](webrtc/phone-05-phone-subscription.png)
 
-### 7.4 关键日志摘录
+### 8.4 关键日志摘录
 
 **网页日志面板**（第二个观看端 `ee47482b` 的完整一次会话，`index.html` 右下角面板原文）：
 
@@ -619,7 +779,7 @@ open 'http://127.0.0.1:8090/?ws=ws://192.168.2.16:8086&cam=phone'
 18:10:50.296 I WebrtcController: 回前台：已恢复相机采集
 ```
 
-### 7.5 数据记录
+### 8.5 数据记录
 
 **「点开始观看 → 出画面」时延**（`performance.now()` / `Date.now()` 在页面里记录，`pcEvents` 由注入的 `RTCPeerConnection` 包装器打点）：
 
@@ -649,7 +809,7 @@ transport: dtlsState=connected iceState=connected
   选中候选对时手机侧是 `192.168.2.15:48529` host，浏览器侧是 `prflx`（对端看到的是局域网地址）。
 - 手机端发送分辨率会随带宽自适应：后摄暗场景刚连上时是 `270×480`（甚至 `180×320`），几秒后爬到 `640×360 / 960×540`；前置摄像头画面亮，很快到 `1280×720`。
 
-### 7.6 踩坑
+### 8.6 踩坑
 
 1. **`screencapture` 权限**：agent 进程没有屏幕录制权限（`could not create image from display`），但 Terminal 有；
    所以 Mac 截屏都是 `osascript` 让 Terminal 延迟执行 `screencapture -x`。注意 Terminal 窗口会挡在截图里，
@@ -673,7 +833,7 @@ transport: dtlsState=connected iceState=connected
 8. **页面用 `127.0.0.1` 打开、WS 用 `192.168.2.16`**：`mqttd` 的 `CheckOrigin` 恒为 true，跨源没问题；
    观看端不采集本地设备，不需要安全上下文，所以可以用局域网 IP 打开。
 
-## 8. 排障
+## 9. 排障
 
 按「先信令、再 ICE、再媒体」顺序查：
 
@@ -694,7 +854,7 @@ transport: dtlsState=connected iceState=connected
 
 ---
 
-## 9. 和涂鸦 / 小米摄像头「信令 + P2P」的对应关系
+## 10. 和涂鸦 / 小米摄像头「信令 + P2P」的对应关系
 
 涂鸦（Tuya）和小米/米家摄像头的实时观看，本质上都是「**信令通道 + P2P 媒体**」两段式；我们的实验
 把云端部分换成本地 MQTT broker，把 P2P 媒体换成标准 WebRTC：
@@ -704,24 +864,24 @@ transport: dtlsState=connected iceState=connected
 | 设备标识 | 设备 ID / DID / 序列号，App 用设备 ID 找到摄像头 | `camId`（`[a-z0-9-]{1,32}`，默认 `phone`） |
 | 信令通道 | 云道长连接 / MQTT / 私有 TCP 长连接，向设备下发会话和信令 | **MQTT**：`webrtc/{camId}/cmd` ↔ `webrtc/{camId}/event`，QoS 1、retain=false；浏览器经 **WebSocket :8086** 连 broker，手机经 TCP :1883 |
 | 会话协商 | App 发起观看请求，设备回会话参数；云端做鉴权/转发 | `offer` → `answer`（SDP），逐条 `candidate`（trickle ICE），`state` 报告连接状态 |
-| NAT 穿透 / P2P | 云端下发 STUN/TURN 与打洞策略，局域网优先直连（LAN 模式），跨网走公网 P2P 或 TURN 中转 | 同 Wi-Fi 只用 `host` candidate 直连（`iceServers: []`）；观看端预留 `stun` 输入框但不填；没有 TURN |
+| NAT 穿透 / P2P | 云端下发 STUN/TURN 与打洞策略，局域网优先直连（LAN 模式），跨网走公网 P2P 或 TURN 中转 | 同 Wi-Fi 默认 `host` candidate 直连；页面可配 STUN/TURN，观看端通过可选 `offer.iceServers` 下发（模拟云端下发短期凭据）；`docs/turn.md` 提供自建 coturn |
 | 媒体传输 | 私有 P2P 协议 / RTP / 厂商封装，端到端加密 | 标准 **WebRTC**（DTLS-SRTP，VP8/VP9/H264/Opus 由浏览器协商） |
 | 单观看端/抢占 | 一个摄像头通常只服务一个实时观看会话，第二个观看者抢占时旧连接收到结束通知 | 新 `offer` 到达摄像头端 → 给旧观看端发 `bye(reason=replaced)` 并关旧 PC |
 | 结束会话 | 挂断/关闭直播由信令通知对端释放 | 观看端 `bye(user_hangup)`；摄像头端 `bye(camera_stopped)`；摄像头端收到 `bye` 关 PC 但直播继续 |
 | 状态上报 | 在线/离线、连接中/已连接/失败 | MQTT 保持连接 + `state=connecting\|connected\|closed\|error` + eventlog |
 | 鉴权/安全 | 账号绑定、设备密钥、云端鉴权、TLS | 实验版：匿名或 `user:pass` 认证 hook、明文 WS/TCP；WebRTC 媒体层本身是加密的。生产化需要 WSS/TLS、Token/ACL、设备授权 |
-| 「局域网直连」模式 | 米家/涂鸦在手机和摄像头同 Wi-Fi 时优先局域网直连，减少云端流量 | 天生就是局域网 host candidate 直连，broker 只转发几百字节信令，视频不走 broker |
+| 「局域网直连」模式 | 米家/涂鸦在手机和摄像头同 Wi-Fi 时优先局域网直连，减少云端流量 | 默认就是局域网 host candidate 直连，broker 只转发几百字节信令；配了 STUN 时诊断面板仍会判断选中 host=局域网直连 |
 
 对应到真实手机接入：Android 端（另一 worker 实现）把「直播」开关映射为摄像头端 1~4 步，
 订阅 `webrtc/{camId}/cmd`、发布 `webrtc/{camId}/event`；网页观看端已经是这个协议的浏览器实现，
-两者可以不做任何协议改动直接互通。要接入云端/跨网时，在现有协议上增加 TURN/中继和鉴权即可，
-信令字段（`offer`/`answer`/`candidate`/`bye`/`state`）不需要改。
+两者可以不做任何协议改动直接互通。跨网时使用已加入的可选 `offer.iceServers` + 自建 STUN/TURN（`docs/turn.md`），
+信令字段（`offer`/`answer`/`candidate`/`bye`/`state`）保持兼容；生产化再补 WSS/TLS 与认证/短期凭据签发。
 
 ---
 
-## 10. 已知限制
+## 11. 已知限制
 
-- **只支持局域网（同一 Wi-Fi/网段）**：没有配置 STUN/TURN，跨网/NAT 后无法直连；`stun` 输入框只是预留。
+- **默认只保证局域网直连**：默认 ICE 配置为空、只收集 host candidate；页面支持配置 STUN/TURN 与 `offer.iceServers`，但跨网/NAT 成功率取决于 NAT 类型与运营商 CGNAT（见第 5 章），远程可靠观看需要自建 TURN（`docs/turn.md`）。
 - **同一时刻只支持一个观看端**：新 offer 会替换旧观看端（旧端收到 `bye(reason=replaced)` 并显示提示）。
 - **信令明文**：`mqttd` 的 TCP/WS 都是明文，没有 TLS/WSS；实验仓库默认 `-allow-anonymous=true`。
   生产化需要 WSS、账号/Token、设备级 ACL。
@@ -735,13 +895,13 @@ transport: dtlsState=connected iceState=connected
   1280×720@30fps）；这是浏览器 BWE 的正常行为，不是采集失败。
 - **网页端不重新协商/自动重连**：MQTT 断开或需要重启会话时重新点「开始观看」/重新打开直播开关；
   `fakecam` 收到 `bye` 会关 PC 但保持直播和订阅，等待下一个 offer。
-- **没有测试 Mac 物理摄像头**：6.x 的 fakecam 验证机器无物理摄像头，用了 Chrome 假摄像头设备；
-  真实摄像头链路已在第 7 节用 **Android 真机（OnePlus PHK110）** 验证（后摄/前摄/麦克风均通）。
+- **没有测试 Mac 物理摄像头**：7.x 的 fakecam 验证机器无物理摄像头，用了 Chrome 假摄像头设备；
+  真实摄像头链路已在第 8 节用 **Android 真机（OnePlus PHK110）** 验证（后摄/前摄/麦克风均通）。
 - **手机端后台不推流**：Android 直播页没有前台服务，切后台只 `stopCapture()` 保持 PC；
-  实测 10 秒内回前台能继续（第 7 节第 8 项），但超过约十几秒后 Android 冻结后台进程，
+  实测 10 秒内回前台能继续（第 8 节第 8 项），但超过约十几秒后 Android 冻结后台进程，
   ICE consent 失败 → `DISCONNECTED/FAILED`，PC 被关（App 会显示 `ICE 连接失败…等待新的 offer`，再点「开始观看」即可重连）。
 - **手机端麦克风中途打开只对下一位观看端生效**：offer 时决定 answer 里有没有 audio m-line；
-  想要声音请在点「开始直播」前先开麦克风（第 7 节第 3 项）。
+  想要声音请在点「开始直播」前先开麦克风（第 8 节第 3 项）。
 - **手机端发送分辨率随带宽自适应**：采集固定 1280×720@30fps，但暗场景/后摄刚连上时发送分辨率可能只有 270×480，
   几秒后才爬升（前摄亮场景很快到 1280×720）；切前摄时相机重开会丢少量包（`packetsLost` 小幅增长但不重协商）。
 - **浏览器/设备兼容性**：以 Chrome 159 验证；Safari/Firefox 理论上支持同一套 WebRTC + mqtt.js，但未逐项验证。
@@ -749,7 +909,7 @@ transport: dtlsState=connected iceState=connected
 
 ---
 
-## 11. 相关文件与命令
+## 12. 相关文件与命令
 
 ```bash
 # 单元/集成测试（含 Paho WS 测试）

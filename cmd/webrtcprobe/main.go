@@ -7,11 +7,15 @@
 //	webrtc/{camId}/event  摄像头端 → 观看端（probe 订阅，收 answer / candidate / state / bye）
 //
 // 每条 payload 都是 UTF-8 JSON，带 v(=1)、type、from；to 指明接收方。
-// 同一 Wi-Fi 只走 host candidate，不配置 STUN/TURN。
+// offer 可带可选 iceServers 字段（与 RTCConfiguration.iceServers 同形，向后兼容）。
+// 默认不配置 STUN/TURN（同一 Wi-Fi 只走 host candidate）；可用 -stun/-turn/-ice-servers-json 做 NAT 穿透实验。
 //
 // 用法:
 //
 //	webrtcprobe -h 127.0.0.1:1883 -cam phone -dur 10s
+//	webrtcprobe -h 127.0.0.1:1883 -stun stun:stun.example.com:3478
+//	webrtcprobe -h 127.0.0.1:1883 -turn turn:user:pass@turn.example.com:3478
+//	webrtcprobe -h 127.0.0.1:1883 -ice-servers-json '[{"urls":"stun:stun.example.com:3478"}]'
 //
 // 退出码：0 = 连接成功并在统计窗口内收到视频 RTP 包（或收到 bye 前已收到）；1 = 失败。
 package main
@@ -64,10 +68,11 @@ type signalMessage struct {
 }
 
 type offerOut struct {
-	V    int    `json:"v"`
-	Type string `json:"type"`
-	From string `json:"from"`
-	SDP  string `json:"sdp"`
+	V          int             `json:"v"`
+	Type       string          `json:"type"`
+	From       string          `json:"from"`
+	SDP        string          `json:"sdp"`
+	ICEServers []iceServerSpec `json:"iceServers,omitempty"`
 }
 
 type candidateOut struct {
@@ -91,8 +96,13 @@ type byeOut struct {
 func cmdTopic(camID string) string   { return "webrtc/" + camID + "/cmd" }
 func eventTopic(camID string) string { return "webrtc/" + camID + "/event" }
 
-func encodeOffer(viewerID, sdp string) ([]byte, error) {
-	return json.Marshal(offerOut{V: protocolVersion, Type: "offer", From: viewerID, SDP: sdp})
+// encodeOffer 生成 offer；可选传入 iceServers（不传或为空时向后兼容，不带该字段）。
+func encodeOffer(viewerID, sdp string, iceServers ...[]iceServerSpec) ([]byte, error) {
+	out := offerOut{V: protocolVersion, Type: "offer", From: viewerID, SDP: sdp}
+	if len(iceServers) > 0 && len(iceServers[0]) > 0 {
+		out.ICEServers = iceServers[0]
+	}
+	return json.Marshal(out)
 }
 
 func encodeCandidate(viewerID, camID, cand string, mid *string, idx int) ([]byte, error) {
@@ -265,6 +275,11 @@ type probeState struct {
 	answerSeen          bool
 	answerSDP           string
 	states              []string
+	localCandidates     []string
+	remoteCandidates    []string
+	localSeen           map[string]bool
+	remoteSeen          map[string]bool
+	iceTimeline         []string
 	byeSeen             bool
 	byeReason           string
 	connectedAt         time.Time
@@ -295,6 +310,38 @@ func (s *probeState) rememberState(value, detail string) {
 	s.states = append(s.states, entry)
 }
 
+func (s *probeState) addLocalCandidate(raw string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.localSeen == nil {
+		s.localSeen = map[string]bool{}
+	}
+	if s.localSeen[raw] {
+		return
+	}
+	s.localSeen[raw] = true
+	s.localCandidates = append(s.localCandidates, raw)
+}
+
+func (s *probeState) addRemoteCandidate(raw string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.remoteSeen == nil {
+		s.remoteSeen = map[string]bool{}
+	}
+	if s.remoteSeen[raw] {
+		return
+	}
+	s.remoteSeen[raw] = true
+	s.remoteCandidates = append(s.remoteCandidates, raw)
+}
+
+func (s *probeState) addIceState(state string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.iceTimeline = append(s.iceTimeline, time.Now().Format("15:04:05.000")+" "+state)
+}
+
 func randomViewerID() string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -316,6 +363,9 @@ func run(args []string) int {
 	dur := fs.Duration("dur", 10*time.Second, "连接成功后的统计时长")
 	user := fs.String("u", "", "MQTT 用户名（可选）")
 	pass := fs.String("P", "", "MQTT 密码（可选）")
+	stunFlag := fs.String("stun", "", "STUN 服务器 URL，逗号分隔多个（例如 stun:stun.example.com:3478,stun:stun.qq.com:3478）")
+	turnFlag := fs.String("turn", "", "TURN 服务器 turn:user:pass@host:port（也支持 turns:...）")
+	iceJSONFlag := fs.String("ice-servers-json", "", "RTCConfiguration.iceServers 形状的 JSON 数组（优先于 -stun/-turn）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -327,10 +377,16 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "-dur 必须大于 0")
 		return 2
 	}
+	iceSpecs, err := buildICEServers(*stunFlag, *turnFlag, *iceJSONFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ICE 服务器配置错误：%v\n", err)
+		return 2
+	}
 
 	viewerID := randomViewerID()
 	log.Printf("webrtcprobe 启动：broker=tcp://%s camId=%s viewerId=%s dur=%s", *host, *camID, viewerID, *dur)
 	log.Printf("信令主题：发布 %s · 订阅 %s（QoS 1，retain=false）", cmdTopic(*camID), eventTopic(*camID))
+	log.Printf("ICE 服务器：%s", describeICEServers(iceSpecs))
 
 	st := &probeState{}
 
@@ -360,14 +416,14 @@ func run(args []string) int {
 	defer mqttClient.Disconnect(250)
 	log.Printf("已连接 broker tcp://%s", *host)
 
-	// ---- 2. PeerConnection（pion/webrtc，Unified Plan，无 STUN/TURN） ----
+	// ---- 2. PeerConnection（pion/webrtc，Unified Plan，使用 -stun/-turn/-ice-servers-json 配置） ----
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterDefaultCodecs(); err != nil {
 		log.Printf("注册默认编解码器失败：%v", err)
 		return 1
 	}
 	api := webrtc.NewAPI(webrtc.WithMediaEngine(m))
-	pc, err := api.NewPeerConnection(webrtc.Configuration{})
+	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: toPionICEServers(iceSpecs)})
 	if err != nil {
 		log.Printf("创建 PeerConnection 失败：%v", err)
 		return 1
@@ -431,6 +487,7 @@ func run(args []string) int {
 			return
 		}
 		init := c.ToJSON()
+		st.addLocalCandidate(init.Candidate)
 		idx := 0
 		if init.SDPMLineIndex != nil {
 			idx = int(*init.SDPMLineIndex)
@@ -440,7 +497,7 @@ func run(args []string) int {
 			log.Printf("编码 candidate 失败：%v", err)
 			return
 		}
-		log.Printf("→ candidate to=%s %s", *camID, truncate(init.Candidate, 90))
+		log.Printf("→ candidate to=%s %s（%s）", *camID, truncate(init.Candidate, 90), formatCandidateString(init.Candidate))
 		if tok := mqttClient.Publish(cmdTopic(*camID), 1, false, payload); !tok.WaitTimeout(publishTimeout) || tok.Error() != nil {
 			log.Printf("发布 candidate 失败：%v", tok.Error())
 		}
@@ -448,6 +505,7 @@ func run(args []string) int {
 
 	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		log.Printf("ICE 状态：%s", state)
+		st.addIceState(state.String())
 		if state == webrtc.ICEConnectionStateConnected || state == webrtc.ICEConnectionStateCompleted {
 			st.mu.Lock()
 			if !st.connected {
@@ -515,7 +573,8 @@ func run(args []string) int {
 				return
 			}
 			st.remoteCandidateSeen.Add(1)
-			log.Printf("← candidate from=%s %s", m.From, truncate(m.Candidate, 90))
+			st.addRemoteCandidate(m.Candidate)
+			log.Printf("← candidate from=%s %s（%s）", m.From, truncate(m.Candidate, 90), formatCandidateString(m.Candidate))
 			idx := 0
 			if m.SDPMIdx0 != nil {
 				idx = *m.SDPMIdx0
@@ -582,7 +641,7 @@ func run(args []string) int {
 	if local := pc.LocalDescription(); local != nil && local.SDP != "" {
 		offerSDP = local.SDP
 	}
-	offerPayload, err := encodeOffer(viewerID, offerSDP)
+	offerPayload, err := encodeOffer(viewerID, offerSDP, iceSpecs)
 	if err != nil {
 		log.Printf("编码 offer 失败：%v", err)
 		return 1
@@ -591,7 +650,7 @@ func run(args []string) int {
 		log.Printf("发布 offer 失败：%v", tok.Error())
 		return 1
 	}
-	log.Printf("→ offer to=%s（%d chars），等待 answer…", cmdTopic(*camID), len(offerSDP))
+	log.Printf("→ offer to=%s（%d chars，iceServers=%s），等待 answer…", cmdTopic(*camID), len(offerSDP), describeICEServers(iceSpecs))
 
 	// ---- 5. 等待 ICE 连上（或提前收到 bye / Ctrl-C） ----
 	sigCh := make(chan os.Signal, 1)
@@ -674,7 +733,8 @@ func run(args []string) int {
 		found           bool
 	}
 	var summary statsSummary
-	for _, s := range pc.GetStats() {
+	report := pc.GetStats()
+	for _, s := range report {
 		inbound, ok := s.(webrtc.InboundRTPStreamStats)
 		if !ok || inbound.Kind != "video" {
 			continue
@@ -689,11 +749,15 @@ func run(args []string) int {
 		summary.frameWidth = inbound.FrameWidth
 		summary.frameHeight = inbound.FrameHeight
 	}
+	selectedPair := extractSelectedPairFromStats(report)
 
 	st.mu.Lock()
 	answerSeen := st.answerSeen
 	answerSDP := st.answerSDP
 	states := append([]string(nil), st.states...)
+	localCandidates := append([]string(nil), st.localCandidates...)
+	remoteCandidates := append([]string(nil), st.remoteCandidates...)
+	iceTimeline := append([]string(nil), st.iceTimeline...)
 	byeSeen := st.byeSeen
 	byeReason := st.byeReason
 	st.mu.Unlock()
@@ -705,6 +769,7 @@ func run(args []string) int {
 	fmt.Println("================ webrtcprobe 结果 ================")
 	fmt.Printf("broker             : tcp://%s\n", *host)
 	fmt.Printf("camId / viewerId   : %s / %s\n", *camID, viewerID)
+	fmt.Printf("ICE 服务器         : %s\n", describeICEServers(iceSpecs))
 	fmt.Printf("收到 answer        : %t\n", answerSeen)
 	if answerSeen {
 		info := parseSDPVideoInfo(answerSDP)
@@ -737,6 +802,25 @@ func run(args []string) int {
 			summary.frameWidth, summary.frameHeight)
 	} else {
 		fmt.Println("getStats（视频入站）: 没有视频入站统计")
+	}
+	fmt.Printf("本地候选（%d）    : %s\n", len(localCandidates), formatCandidateList(localCandidates))
+	fmt.Printf("远端候选（%d）    : %s\n", len(remoteCandidates), formatCandidateList(remoteCandidates))
+	fmt.Printf("ICE 状态时间线     : %s\n", func() string {
+		if len(iceTimeline) == 0 {
+			return "（无）"
+		}
+		return strings.Join(iceTimeline, " → ")
+	}())
+	if selectedPair != nil {
+		fmt.Printf("选中候选对         : local=%s（id=%s） ↔ remote=%s（id=%s） state=%s nominated=%t selected=%t\n",
+			selectedPair.LocalText, selectedPair.LocalID, selectedPair.RemoteText, selectedPair.RemoteID,
+			selectedPair.State, selectedPair.Nominated, selectedPair.Selected)
+		fmt.Printf("选中候选对 RTT     : %.1f ms · bytesSent=%d · bytesReceived=%d\n",
+			selectedPair.RTTMs, selectedPair.BytesSent, selectedPair.BytesReceived)
+		fmt.Printf("结论               : %s\n", concludePair(selectedPair.LocalType, selectedPair.RemoteType))
+	} else {
+		fmt.Println("选中候选对         : 未选中（candidate-pair 尚未 selected/nominated）")
+		fmt.Printf("结论               : %s\n", concludePair("", ""))
 	}
 	fmt.Printf("state 消息         : %s\n", strings.Join(states, " → "))
 	fmt.Printf("收到 bye           : %t", byeSeen)

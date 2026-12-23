@@ -1,0 +1,48 @@
+# mqtt-lab 远程实验部署：mqttd（MQTT TCP :1883 + MQTT over WebSocket :8086） + coturn（STUN/TURN :3478 + 中继端口段）
+#
+# 本地 Mac 验证（避开现场 owner 占用的 1883/8086）：
+#   MQTT_TCP_PORT=18831 MQTT_WS_PORT=8087 docker compose -f deploy/docker-compose.yml up -d --build
+#   docker compose -f deploy/docker-compose.yml logs -f coturn mqttd
+#   docker compose -f deploy/docker-compose.yml down
+#
+# IDC（Linux，前面有 nginx 80/443）：
+#   - 先按 docs/turn.md 修改 turnserver.conf 的 realm / user / external-ip
+#   - mqttd 的 WS 端口默认只绑定 127.0.0.1:8086，由 nginx 443 的 /mqtt 反代成 wss
+#   - 手机 MQTT TCP :1883 可对外放行（或在 nginx stream 用 8883 TLS 直通，见 deploy/nginx-mqtt.conf）
+#   - 云安全组/防火墙放行 TCP 1883、TCP 80/443、UDP/TCP 3478、UDP 49160-49200
+
+services:
+  mqttd:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: mqtt-lab/mqttd:local
+    restart: unless-stopped
+    command: ["-addr", ":1883", "-ws-addr", ":8086", "-debug"]
+    ports:
+      # 手机/命令行 MQTT over TCP（IDC 对公网开放时注意加认证/防火墙）
+      - "${MQTT_TCP_BIND:-0.0.0.0}:${MQTT_TCP_PORT:-1883}:1883"
+      # 浏览器 MQTT over WebSocket：IDC 默认只绑本机给 nginx 反代；本地验证可设 MQTT_WS_BIND=0.0.0.0
+      - "${MQTT_WS_BIND:-127.0.0.1}:${MQTT_WS_PORT:-8086}:8086"
+    # 本地/IDC 都可挂日志卷（可选）：
+    # volumes:
+    #   - ./logs/mqttd:/var/log/mqttd
+
+  coturn:
+    image: coturn/coturn:4.6.3
+    restart: unless-stopped
+    command: ["-c", "/etc/coturn/turnserver.conf", "--log-file=stdout"]
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      # TLS / turns 时挂载证书目录，并在 turnserver.conf 解开 cert/pkey：
+      # - ./certs:/etc/coturn/certs:ro
+    ports:
+      - "${TURN_PORT:-3478}:3478/udp"
+      - "${TURN_PORT:-3478}:3478/tcp"
+      # 中继端口段要与 turnserver.conf 的 min-port/max-port 保持一致（默认 49160-49200）
+      - "49160-49200:49160-49200/udp"
+      # TLS / turns（可选；启用后在 turnserver.conf 配置证书）：
+      # - "5349:5349/udp"
+      # - "5349:5349/tcp"
+      # - "443:443/udp"
+      # - "443:443/tcp"
