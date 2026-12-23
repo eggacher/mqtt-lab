@@ -532,7 +532,7 @@ class WebrtcController(
             // ICE 服务器选择（协议补充）：offer 带 iceServers 且 App 开关「使用观看端下发的 ICE 服务器」为开
             // → 本次会话用观看端下发的；否则用 App 里自己配的（旧「直播」Tab 两者都为空 → 只用 host candidate）。
             val appEntries = activeIceConfig.toEntries()
-            val useViewer = activeIceConfig.useViewerProvided && !offerIceServers.isNullOrEmpty()
+            val useViewer = activeIceConfig.useViewerProvided && offerIceServers != null
             val chosenEntries = if (useViewer) offerIceServers!! else appEntries
             val iceServers = IceServers.toWebrtcIceServers(chosenEntries)
             val iceSource = when {
