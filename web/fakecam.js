@@ -18,6 +18,13 @@
 
   var wsInput = $("wsUrl");
   var camInput = $("camId");
+  var stunUrlsInput = $("stunUrls");
+  var turnUrlsInput = $("turnUrls");
+  var turnUsernameInput = $("turnUsername");
+  var turnCredentialInput = $("turnCredential");
+  var useOfferIceInput = $("useOfferIce");
+  var presetNoneBtn = $("presetNoneBtn");
+  var presetCnStunBtn = $("presetCnStunBtn");
   var liveToggle = $("liveToggle");
   var micToggle = $("micToggle");
   var bannerEl = $("banner");
@@ -30,6 +37,16 @@
   var clearLogBtn = $("clearLogBtn");
 
   var logger = L.createLogger($("log"));
+  var diag = L.createIceDiag({
+    localEl: $("iceLocalCandidates"),
+    remoteEl: $("iceRemoteCandidates"),
+    pairEl: $("iceSelectedPair"),
+    conclusionEl: $("iceConclusion"),
+    timelineEl: $("iceTimeline"),
+    localCountEl: $("iceLocalCount"),
+    remoteCountEl: $("iceRemoteCount")
+  });
+  var ICE_STORAGE_KEY = "mqttlab.ice.fakecam.v1";
 
   var cam = {
     active: false,
@@ -38,6 +55,8 @@
     wsUrl: "",
     camId: "",
     mic: true,
+    ownIceServers: [],
+    useOfferIce: true,
     client: null,
     stream: null,
     pc: null,
@@ -51,7 +70,8 @@
     answerPublished: false,
     connectingSent: false,
     pendingConnected: false,
-    lastSentState: null
+    lastSentState: null,
+    statsTimer: null
   };
 
   // ---------- 初始化 ----------
@@ -60,8 +80,57 @@
   camInput.value = L.urlParam("cam") || "phone";
   if (L.urlParam("mic") === "0") micToggle.checked = false;
 
+  // ICE 服务器配置（本页自己的 STUN/TURN）与「使用观看端下发的 ICE 服务器」开关，保存到 localStorage。
+  var savedIce = L.loadIcePrefs(ICE_STORAGE_KEY);
+  if (savedIce) {
+    stunUrlsInput.value = savedIce.stunText || "";
+    turnUrlsInput.value = savedIce.turnUrlsText || "";
+    turnUsernameInput.value = savedIce.turnUsername || "";
+    turnCredentialInput.value = savedIce.turnCredential || "";
+    useOfferIceInput.checked = savedIce.useOfferIce !== false;
+  }
+  var legacyStun = L.urlParam("stun");
+  if (legacyStun) {
+    stunUrlsInput.value = String(legacyStun).split(/[,\n]/).map(function (s) { return s.trim(); })
+      .filter(Boolean).join("\n");
+  }
+
+  function currentIcePrefs() {
+    return {
+      stunText: stunUrlsInput.value,
+      turnUrlsText: turnUrlsInput.value,
+      turnUsername: turnUsernameInput.value,
+      turnCredential: turnCredentialInput.value,
+      useOfferIce: useOfferIceInput.checked
+    };
+  }
+
+  function saveIcePrefs() {
+    L.saveIcePrefs(ICE_STORAGE_KEY, currentIcePrefs());
+  }
+  saveIcePrefs(); // 首次打开也落盘，保证 localStorage 里始终有完整配置
+
+  [stunUrlsInput, turnUrlsInput, turnUsernameInput, turnCredentialInput].forEach(function (el) {
+    el.addEventListener("input", saveIcePrefs);
+  });
+  useOfferIceInput.addEventListener("change", saveIcePrefs);
+  presetNoneBtn.addEventListener("click", function () {
+    stunUrlsInput.value = "";
+    turnUrlsInput.value = "";
+    saveIcePrefs();
+    logger.sys("ICE 预设：无（仅 host candidate）");
+  });
+  presetCnStunBtn.addEventListener("click", function () {
+    stunUrlsInput.value = L.ICE_PRESETS.cn.stun;
+    saveIcePrefs();
+    logger.sys("ICE 预设：国内公共 STUN（第三方公共服务，可能不可用；远程实验建议自建 STUN/TURN）");
+  });
+  diag.reset();
+
   logger.sys("假摄像头已加载。默认 WS = " + L.defaultWsUrl());
   logger.sys("摄像头端：订阅 webrtc/{camId}/cmd（QoS 1）；from 固定用 camId；信令 retain=false");
+  logger.sys("ICE 配置：本页=" + L.describeIceServers(L.buildIceServers(currentIcePrefs())) +
+    "；使用观看端下发的 ICE 服务器=" + useOfferIceInput.checked);
 
   liveToggle.addEventListener("change", function () {
     if (liveToggle.checked) {
@@ -115,6 +184,8 @@
     cam.wsUrl = wsUrl;
     cam.camId = camId;
     cam.mic = micToggle.checked;
+    cam.ownIceServers = L.buildIceServers(currentIcePrefs());
+    cam.useOfferIce = useOfferIceInput.checked;
     cam.topicCmd = "webrtc/" + camId + "/cmd";
     cam.topicEvent = "webrtc/" + camId + "/event";
     cam.currentViewer = null;
@@ -125,12 +196,21 @@
     wsInput.disabled = true;
     camInput.disabled = true;
     micToggle.disabled = true;
+    stunUrlsInput.disabled = true;
+    turnUrlsInput.disabled = true;
+    turnUsernameInput.disabled = true;
+    turnCredentialInput.disabled = true;
+    useOfferIceInput.disabled = true;
+    presetNoneBtn.disabled = true;
+    presetCnStunBtn.disabled = true;
     L.setBanner(bannerEl, "");
     L.setStatus(pcStatusEl, "未建立", "");
     L.setStatus(viewerStateEl, "—", "");
     L.setStatus(mqttStatusEl, "连接中…", "warn");
 
     logger.sys("开始直播：camId=" + camId + " mic=" + cam.mic + " ws=" + wsUrl);
+    logger.sys("本页 ICE 服务器：" + L.describeIceServers(cam.ownIceServers) +
+      "；使用观看端下发的 ICE 服务器=" + cam.useOfferIce);
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       failStartLive(session, "当前页面不是安全上下文：浏览器只在 http://localhost 或 https 下开放网页摄像头。请用 http://localhost:8090/fakecam.html 打开本页。");
@@ -308,15 +388,27 @@
       if (cam.offerSeq !== mySeq || !cam.active) return;
     }
     if (cam.offerSeq !== mySeq || !cam.active) return;
-    await createPeerForViewer(viewerId, msg.sdp, mySeq);
+
+    // 协议补充：offer 带 iceServers 且本页开关打开 → 本次会话用观看端下发的；否则用本页配置。
+    var offerIce = L.sanitizeIceServers(msg.iceServers);
+    var useOfferIce = cam.useOfferIce && offerIce !== null;
+    var iceServers = useOfferIce ? offerIce : cam.ownIceServers;
+    var iceSource = useOfferIce ? "观看端下发 offer.iceServers" : "本页 ICE 配置";
+    await createPeerForViewer(viewerId, msg.sdp, mySeq, iceServers, iceSource);
   }
 
-  async function createPeerForViewer(viewerId, offerSdp, seq) {
+  async function createPeerForViewer(viewerId, offerSdp, seq, iceServers, iceSource) {
     var stream = cam.stream;
     if (!stream) return;
 
-    // 同一 Wi-Fi 下只需要 host candidate（本机网卡地址），不需要 STUN/TURN。
-    var pc = new RTCPeerConnection({ iceServers: [] });
+    var pc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: iceServers || [] });
+    } catch (err) {
+      logger.err("创建 RTCPeerConnection 失败（检查 ICE 服务器配置）：" + errText(err));
+      L.setStatus(pcStatusEl, "失败", "bad");
+      return;
+    }
     cam.pc = pc;
     cam.currentViewer = viewerId;
     L.setStatus(viewerStateEl, viewerId, "warn");
@@ -325,8 +417,12 @@
     cam.pendingConnected = false;
     cam.lastSentState = null;
     cam.pendingLocalCandidates = [];
+    diag.reset();
     updatePcStatusUi(pc);
-    logger.sys("为观看端 " + viewerId + " 创建 RTCPeerConnection（iceServers 为空，只用 host candidate）");
+    diag.recordIceState(pc.iceConnectionState || "new");
+    logger.sys("为观看端 " + viewerId + " 创建 RTCPeerConnection；ICE 服务器来源：" + iceSource +
+      " → " + L.describeIceServers(iceServers || []));
+    startCameraStatsTimer(pc, seq);
 
     // 加轨道：视频必加；麦克风开着时加音频轨道。
     var videoTracks = stream.getVideoTracks();
@@ -342,6 +438,7 @@
         logger.sys("本地 ICE 候选收集结束（candidate 为空字符串，按协议不必发送）");
         return;
       }
+      diag.addLocal(ev.candidate.candidate);
       var cmsg = {
         v: 1,
         type: "candidate",
@@ -444,6 +541,7 @@
       logger.sys("观看端候选收集结束（candidate 为空字符串）");
       return;
     }
+    diag.addRemote(msg.candidate);
     var cand = {
       candidate: msg.candidate,
       sdpMid: (msg.sdpMid === undefined ? null : msg.sdpMid),
@@ -483,6 +581,7 @@
     var cs = pc.connectionState || "";
     var ice = pc.iceConnectionState || "";
     logger.sys("PC connectionState=" + cs + "，ICE connectionState=" + ice);
+    diag.recordIceState(ice || cs);
     updatePcStatusUi(pc);
 
     if (ice === "connected" || ice === "completed" || cs === "connected") {
@@ -543,8 +642,29 @@
     L.setStatus(pcStatusEl, text, level);
   }
 
+  // 摄像头端也需要定时 poll getStats 取选中候选对 / RTT / 结论（与观看端诊断字段一致）。
+  function startCameraStatsTimer(pc, seq) {
+    if (cam.statsTimer !== null) {
+      clearInterval(cam.statsTimer);
+      cam.statsTimer = null;
+    }
+    function poll() {
+      if (cam.pc !== pc || cam.offerSeq !== seq) return;
+      pc.getStats().then(function (report) {
+        if (cam.pc !== pc || cam.offerSeq !== seq) return;
+        diag.updateSelectedPair(L.extractSelectedPair(report));
+      }).catch(function () { /* ignore */ });
+    }
+    poll();
+    cam.statsTimer = setInterval(poll, 2000);
+  }
+
   // 关闭 PC 并摘掉回调（主动关闭时不发 state=closed，避免给已挂断/被替换的观看端发无意义状态）。
   function detachAndClosePc() {
+    if (cam.statsTimer !== null) {
+      clearInterval(cam.statsTimer);
+      cam.statsTimer = null;
+    }
     var pc = cam.pc;
     cam.pc = null;
     if (pc) {
@@ -594,6 +714,13 @@
     wsInput.disabled = false;
     camInput.disabled = false;
     micToggle.disabled = false;
+    stunUrlsInput.disabled = false;
+    turnUrlsInput.disabled = false;
+    turnUsernameInput.disabled = false;
+    turnCredentialInput.disabled = false;
+    useOfferIceInput.disabled = false;
+    presetNoneBtn.disabled = false;
+    presetCnStunBtn.disabled = false;
     L.setStatus(mqttStatusEl, "未连接", "");
     L.setStatus(pcStatusEl, "已关闭", "");
     L.setStatus(viewerStateEl, "—", "");

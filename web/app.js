@@ -15,7 +15,13 @@
 
   var wsInput = $("wsUrl");
   var camInput = $("camId");
-  var stunInput = $("stunUrl");
+  var stunUrlsInput = $("stunUrls");
+  var turnUrlsInput = $("turnUrls");
+  var turnUsernameInput = $("turnUsername");
+  var turnCredentialInput = $("turnCredential");
+  var sendIceServersInput = $("sendIceServers");
+  var presetNoneBtn = $("presetNoneBtn");
+  var presetCnStunBtn = $("presetCnStunBtn");
   var startBtn = $("startBtn");
   var hangupBtn = $("hangupBtn");
   var bannerEl = $("banner");
@@ -29,6 +35,16 @@
   var clearLogBtn = $("clearLogBtn");
 
   var logger = L.createLogger($("log"));
+  var diag = L.createIceDiag({
+    localEl: $("iceLocalCandidates"),
+    remoteEl: $("iceRemoteCandidates"),
+    pairEl: $("iceSelectedPair"),
+    conclusionEl: $("iceConclusion"),
+    timelineEl: $("iceTimeline"),
+    localCountEl: $("iceLocalCount"),
+    remoteCountEl: $("iceRemoteCount")
+  });
+  var ICE_STORAGE_KEY = "mqttlab.ice.viewer.v1";
 
   var state = {
     active: false,
@@ -36,7 +52,8 @@
     wsUrl: "",
     camId: "",
     viewerId: "",
-    stun: "",
+    iceServers: [],
+    sendIceServers: true,
     client: null,
     pc: null,
     topicEvent: "",
@@ -52,7 +69,53 @@
 
   wsInput.value = L.urlParam("ws") || L.defaultWsUrl();
   camInput.value = L.urlParam("cam") || "phone";
-  stunInput.value = L.urlParam("stun") || "";
+
+  // ICE 服务器配置：localStorage 持久化；旧的 ?stun=... 参数仍兼容（覆盖 STUN 多行框）。
+  var savedIce = L.loadIcePrefs(ICE_STORAGE_KEY);
+  if (savedIce) {
+    stunUrlsInput.value = savedIce.stunText || "";
+    turnUrlsInput.value = savedIce.turnUrlsText || "";
+    turnUsernameInput.value = savedIce.turnUsername || "";
+    turnCredentialInput.value = savedIce.turnCredential || "";
+    sendIceServersInput.checked = savedIce.sendIceServers !== false;
+  }
+  var legacyStun = L.urlParam("stun");
+  if (legacyStun) {
+    stunUrlsInput.value = String(legacyStun).split(/[,\n]/).map(function (s) { return s.trim(); })
+      .filter(Boolean).join("\n");
+  }
+
+  function currentIcePrefs() {
+    return {
+      stunText: stunUrlsInput.value,
+      turnUrlsText: turnUrlsInput.value,
+      turnUsername: turnUsernameInput.value,
+      turnCredential: turnCredentialInput.value,
+      sendIceServers: sendIceServersInput.checked
+    };
+  }
+
+  function saveIcePrefs() {
+    L.saveIcePrefs(ICE_STORAGE_KEY, currentIcePrefs());
+  }
+  saveIcePrefs(); // 首次打开也落盘，保证 localStorage 里始终有完整配置
+
+  [stunUrlsInput, turnUrlsInput, turnUsernameInput, turnCredentialInput].forEach(function (el) {
+    el.addEventListener("input", saveIcePrefs);
+  });
+  sendIceServersInput.addEventListener("change", saveIcePrefs);
+  presetNoneBtn.addEventListener("click", function () {
+    stunUrlsInput.value = "";
+    turnUrlsInput.value = "";
+    saveIcePrefs();
+    logger.sys("ICE 预设：无（仅 host candidate）");
+  });
+  presetCnStunBtn.addEventListener("click", function () {
+    stunUrlsInput.value = L.ICE_PRESETS.cn.stun;
+    saveIcePrefs();
+    logger.sys("ICE 预设：国内公共 STUN（第三方公共服务，可能不可用；远程实验建议自建 STUN/TURN）");
+  });
+  diag.reset();
 
   // 假摄像头需要 localhost/127.0.0.1 安全上下文；从局域网 IP 打开观看端时，
   // 把页内链接改到本机 localhost（端口不变），避免点过去才发现摄像头被浏览器禁用。
@@ -99,7 +162,9 @@
       return;
     }
 
-    var stun = stunInput.value.trim();
+    var icePrefs = currentIcePrefs();
+    var iceServers = L.buildIceServers(icePrefs);
+    var sendIce = !!icePrefs.sendIceServers;
     var session = ++state.session;
     var viewerId = L.randomViewerId();
 
@@ -107,7 +172,8 @@
     state.wsUrl = wsUrl;
     state.camId = camId;
     state.viewerId = viewerId;
-    state.stun = stun;
+    state.iceServers = iceServers;
+    state.sendIceServers = sendIce;
     state.client = null;
     state.pc = null;
     state.topicEvent = "webrtc/" + camId + "/event";
@@ -125,12 +191,13 @@
     L.setStatus(pcStatusEl, "未开始", "");
     L.setStatus(camStateEl, "等待信令", "");
     resetStats();
+    diag.reset();
     setControlsEnabled(false);
     startBtn.disabled = true;
     hangupBtn.disabled = false;
 
-    logger.sys("开始观看：viewerId=" + viewerId + " camId=" + camId + " ws=" + wsUrl +
-      (stun ? " stun=" + stun : "（未填 STUN → 局域网只用 host candidate）"));
+    logger.sys("开始观看：viewerId=" + viewerId + " camId=" + camId + " ws=" + wsUrl);
+    logger.sys("ICE 服务器：" + L.describeIceServers(iceServers) + "；随 offer 下发 iceServers=" + sendIce);
 
     var clientId = "viewer-" + camId + "-" + viewerId;
     var client;
@@ -190,12 +257,19 @@
   async function startPeer(session) {
     if (state.session !== session) return;
 
-    // 预留 STUN 配置项：同一 Wi-Fi 下留空即可，靠 host candidate（本机网卡地址）直连。
-    var iceServers = state.stun ? [{ urls: state.stun }] : [];
-    var pc = new RTCPeerConnection({ iceServers: iceServers });
+    // 观看端始终用本页配置的 ICE 服务器建 PC（默认空 = 只用 host candidate）。
+    var iceServers = state.iceServers || [];
+    var pc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: iceServers });
+    } catch (err) {
+      failStart(session, "创建 RTCPeerConnection 失败（检查 ICE 服务器配置）：" + errText(err));
+      return;
+    }
     state.pc = pc;
     L.setStatus(pcStatusEl, "新建", "warn");
-    logger.sys("创建 RTCPeerConnection，iceServers=" + (iceServers.length ? state.stun : "空（仅 host candidate）"));
+    logger.sys("创建 RTCPeerConnection，iceServers=" + L.describeIceServers(iceServers));
+    diag.recordIceState(pc.iceConnectionState || "new");
 
     // 步骤 2：两个 transceiver，方向都是 recvonly。
     pc.addTransceiver("video", { direction: "recvonly" });
@@ -209,6 +283,7 @@
         logger.sys("本地 ICE 候选收集结束（candidate 为空字符串，按协议不必发送）");
         return;
       }
+      diag.addLocal(ev.candidate.candidate);
       var msg = {
         v: 1,
         type: "candidate",
@@ -249,6 +324,7 @@
     pc.oniceconnectionstatechange = function () {
       if (state.pc !== pc) return;
       logger.sys("ICE connectionState=" + pc.iceConnectionState);
+      diag.recordIceState(pc.iceConnectionState);
       updatePcStatus(pc);
     };
 
@@ -264,6 +340,8 @@
         from: state.viewerId,
         sdp: pc.localDescription.sdp
       };
+      // 协议补充：可选的 iceServers 字段（向后兼容；摄像头端开关打开时用这份配置）。
+      if (state.sendIceServers) offerMsg.iceServers = state.iceServers;
       logger.tx("offer → webrtc/" + state.camId + "/cmd " + L.formatSignal(offerMsg));
       await L.publishSignal(state.client, "webrtc/" + state.camId + "/cmd", offerMsg);
       if (state.pc !== pc || state.session !== session) return;
@@ -352,6 +430,7 @@
       logger.sys("摄像头端候选收集结束（candidate 为空字符串）");
       return;
     }
+    diag.addRemote(msg.candidate);
     var cand = {
       candidate: msg.candidate,
       sdpMid: (msg.sdpMid === undefined ? null : msg.sdpMid),
@@ -578,6 +657,9 @@
     }
     if (state.pc !== pc || state.session !== session) return;
 
+    // 先更新选中候选对 / RTT / 结论（不依赖视频入站是否存在）
+    diag.updateSelectedPair(L.extractSelectedPair(report));
+
     var videoInbound = null;
     report.forEach(function (r) {
       if (r.type === "inbound-rtp" && (r.kind === "video" || r.mediaType === "video")) videoInbound = r;
@@ -649,7 +731,13 @@
   function setControlsEnabled(enabled) {
     wsInput.disabled = !enabled;
     camInput.disabled = !enabled;
-    stunInput.disabled = !enabled;
+    stunUrlsInput.disabled = !enabled;
+    turnUrlsInput.disabled = !enabled;
+    turnUsernameInput.disabled = !enabled;
+    turnCredentialInput.disabled = !enabled;
+    sendIceServersInput.disabled = !enabled;
+    presetNoneBtn.disabled = !enabled;
+    presetCnStunBtn.disabled = !enabled;
   }
 
   function showError(message) {

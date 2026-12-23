@@ -11,15 +11,15 @@
     <header class="top">
       <div>
         <h1>mqtt-lab · 网页观看端</h1>
-        <div class="sub">MQTT 传信令（WebSocket）· WebRTC 传视频（同一 Wi-Fi 局域网 P2P 直连）</div>
+        <div class="sub">MQTT 传信令（WebSocket）· WebRTC 传视频（同 Wi-Fi P2P 直连；可配 STUN/TURN 做远程打洞/中继）</div>
       </div>
       <nav>
         <a id="fakecamLink" href="fakecam.html">假摄像头自测 →</a>
-        <span style="color: var(--muted)">文档：docs/webrtc.md</span>
+        <span style="color: var(--muted)">文档：docs/webrtc.md · docs/turn.md</span>
       </nav>
     </header>
 
-    <section class="card controls">
+    <section class="card controls controls-3">
       <div class="field">
         <label for="wsUrl">MQTT over WebSocket 地址</label>
         <input id="wsUrl" type="text" autocomplete="off" spellcheck="false" placeholder="ws://192.168.2.16:8086">
@@ -28,13 +28,45 @@
         <label for="camId">camId（摄像头标识）</label>
         <input id="camId" type="text" autocomplete="off" spellcheck="false" value="phone" placeholder="phone">
       </div>
-      <div class="field">
-        <label for="stunUrl">可选 STUN（局域网留空）</label>
-        <input id="stunUrl" type="text" autocomplete="off" spellcheck="false" placeholder="留空：只用 host candidate">
-      </div>
       <div class="buttons">
         <button id="startBtn" class="primary" type="button">开始观看</button>
         <button id="hangupBtn" class="danger" type="button" disabled>挂断</button>
+      </div>
+    </section>
+
+    <section class="card ice-config">
+      <h2 class="panel-title">
+        <span>ICE 服务器配置（STUN / TURN）</span>
+        <span class="hint">留空 = 仅 host candidate（局域网直连）；远程实验见 docs/webrtc.md「远程 P2P」与 docs/turn.md</span>
+      </h2>
+      <div class="ice-config-grid">
+        <div class="field">
+          <label for="stunUrls">STUN 服务器（每行一个）</label>
+          <textarea id="stunUrls" rows="3" spellcheck="false" placeholder="stun:stun.miwifi.com:3478&#10;stun:stun.qq.com:3478"></textarea>
+        </div>
+        <div class="field">
+          <label for="turnUrls">TURN URL（每行一个，可同时写 udp / tcp）</label>
+          <textarea id="turnUrls" rows="3" spellcheck="false" placeholder="turn:turn.example.com:3478?transport=udp&#10;turn:turn.example.com:443?transport=tcp"></textarea>
+        </div>
+        <div class="field">
+          <label for="turnUsername">TURN username</label>
+          <input id="turnUsername" type="text" autocomplete="off" spellcheck="false" placeholder="短期凭据用户名 / 静态用户名">
+          <label for="turnCredential" style="margin-top:6px">TURN credential</label>
+          <input id="turnCredential" type="text" autocomplete="off" spellcheck="false" placeholder="短期凭据密码 / 静态密码">
+        </div>
+      </div>
+      <div class="ice-config-actions">
+        <div class="buttons">
+          <button id="presetNoneBtn" type="button">无（仅 host）</button>
+          <button id="presetCnStunBtn" type="button">国内公共 STUN</button>
+        </div>
+        <div class="switch-row">
+          <label class="switch" for="sendIceServers">
+            <input id="sendIceServers" type="checkbox" checked>
+            <span>随 offer 下发 iceServers</span>
+          </label>
+          <span class="hint">默认开；配置自动保存到 localStorage。摄像头端开启「使用观看端下发的 ICE 服务器」时用这份配置；TURN 凭据会随信令明文传输，生产请用短期凭据。</span>
+        </div>
       </div>
     </section>
 
@@ -59,7 +91,7 @@
         </div>
         <div class="video-meta">
           <span>视频来源：<strong id="videoSource">—</strong></span>
-          <span id="videoHint">同 Wi-Fi 下走 host candidate，不需要 STUN/TURN</span>
+          <span id="videoHint">默认同 Wi-Fi 走 host candidate；配置 STUN/TURN 后可跨网打洞或中继</span>
         </div>
       </section>
 
@@ -86,8 +118,34 @@
       </div>
     </div>
 
+    <section class="card diag-card">
+      <h2 class="panel-title">ICE 诊断 <span class="hint">本地/远端候选 · 选中候选对/RTT · 结论 · 状态时间线</span></h2>
+      <div class="diag-top">
+        <div class="diag-conclusion" id="iceConclusion">等待 ICE 连通后判断</div>
+        <div class="diag-note">结论：host + host = 局域网直连；含 srflx/prflx 且无 relay = 打洞直连；任一方 relay = TURN 中继</div>
+      </div>
+      <div class="diag-grid">
+        <div class="diag-block">
+          <div class="diag-title">本地候选（onicecandidate）<span class="count" id="iceLocalCount">0</span></div>
+          <div class="diag-list" id="iceLocalCandidates"></div>
+        </div>
+        <div class="diag-block">
+          <div class="diag-title">远端候选（信令 candidate）<span class="count" id="iceRemoteCount">0</span></div>
+          <div class="diag-list" id="iceRemoteCandidates"></div>
+        </div>
+        <div class="diag-block">
+          <div class="diag-title">选中候选对（getStats candidate-pair）</div>
+          <div class="diag-pair" id="iceSelectedPair">等待 ICE 连通（candidate-pair 尚未选中）</div>
+        </div>
+        <div class="diag-block">
+          <div class="diag-title">ICE 状态时间线 <span class="hint">毫秒时间戳</span></div>
+          <div class="diag-timeline" id="iceTimeline"></div>
+        </div>
+      </div>
+    </section>
+
     <footer class="note">
-      观看端流程：连 WS → 订阅 webrtc/{camId}/event (QoS 1) → 加 recvonly 音视频 transceiver → 发 offer → 收 answer/candidate → ontrack 播放
+      观看端流程：连 WS → 订阅 webrtc/{camId}/event (QoS 1) → 加 recvonly 音视频 transceiver → 发 offer（可带 iceServers）→ 收 answer/candidate → ontrack 播放
     </footer>
   </div>
 

@@ -165,8 +165,12 @@ Paho 自动化断言：`go test -race ./interop`（QoS 0/1/2、QoS 降级、reta
 - **没有 ACL**：`auth.Hook.OnACLCheck` 一律放行；认证只区分匿名/用户密码。
 - **存储**：会话与保留消息都在内存里（mochi 默认无持久化存储 hook），进程重启即清空。
 - **监听器**：默认启用 TCP（`-addr :1883`）与 WebSocket（`-ws-addr :8086`，传空字符串关闭）；未启用 TLS/WSS / Unix socket。
-- **WebRTC 直播**：只支持同一 Wi-Fi/局域网（host candidate，不配 STUN/TURN）、同时只支持一个观看端；
+- **WebRTC 直播**：默认同一 Wi-Fi/局域网（host candidate）；可配置 STUN/TURN 跨网，同时只支持一个观看端；
   信令与 WS 是明文且默认允许匿名；`fakecam` 必须用 `http://localhost:8090` 打开；详见 [`docs/webrtc.md`](docs/webrtc.md) 的「已知限制」。
 - **协议版本**：`brokerapp` 把 `MinimumProtocolVersion` 设为 4（拒绝 3.1 客户端）；
   mochi 同时实现 MQTT v5，本项目只按 MQTT 3.1.1 使用与验证。
 - **`$SYS` 刷新**：mochi 内置 `$SYS/broker/*` 保留消息，`brokerapp` 把刷新间隔从 1s 调成 10s。
+
+## 远程 WebRTC 实验
+
+观看端与假摄像头支持配置 STUN/TURN 和查看 ICE 候选对；操作与诊断见 [WebRTC 文档](docs/webrtc.md)，部署见 [coturn](docs/turn.md) 和 [IDC](docs/deploy-idc.md)。
