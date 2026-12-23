@@ -83,3 +83,31 @@ data class PublishUiResult(
     val success: Boolean,
     val text: String,
 )
+
+/** 直播页的连接阶段：
+ * Idle（空闲）/ Waiting（已订阅，等观看端 offer）/ Connecting（已收到 offer，正在协商）/ Connected（观看中）/ Error。 */
+enum class LivePhase {
+    Idle,
+    Waiting,
+    Connecting,
+    Connected,
+    Error,
+}
+
+/** 直播页 UI 状态（摄像头端）。 */
+data class LiveUiState(
+    /** 「开始直播」开关：true = 已开播（采集 + 预览 + 订阅 webrtc/{camId}/cmd）。 */
+    val streaming: Boolean = false,
+    val camId: String = "phone",
+    /** 当前观看端 viewerId；没有观看端时为 null。 */
+    val viewerId: String? = null,
+    val phase: LivePhase = LivePhase.Idle,
+    /** 状态栏第二行：协议阶段、错误原因或提示。 */
+    val detail: String = "尚未开始直播",
+    /** ICE 连上（state=connected）的时刻，用于显示连接时长。 */
+    val connectedAtMs: Long? = null,
+    /** 麦克风开关：默认关，打开后 offer 里才会加音频轨道。 */
+    val micEnabled: Boolean = false,
+    /** 当前使用前置摄像头（用于镜像预览）。 */
+    val frontCamera: Boolean = false,
+)

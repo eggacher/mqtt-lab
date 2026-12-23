@@ -65,6 +65,11 @@ dependencies {
     // MQTT 客户端只用 HiveMQ（纯 Java，支持 Android），协议固定 MQTT 3.1.1
     implementation("com.hivemq:hivemq-mqtt-client:1.4.2")
 
+    // 直播页：预编译 libwebrtc（org.webrtc.* + libjingle_peerconnection_so.so），
+    // 采集用包内自带的 Camera2Enumerator / CameraVideoCapturer，不引 CameraX。
+    // 旧的 org.webrtc:google-webrtc 已停止维护、不可用。
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-tooling-preview")
 }
