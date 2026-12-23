@@ -12,10 +12,11 @@
   var CAM_ID_RE = /^[a-z0-9-]{1,32}$/;
   var DEFAULT_WS_PORT = 8086;
 
-  // 网页端默认 WS 地址 = ws://<页面所在主机>:8086。
+  // HTTPS 使用同域反代；HTTP 使用页面所在主机的 8086 端口。
   // 从 Mac 的 :8090 打开（例如 http://192.168.2.16:8090/）时自动变成 192.168.2.16。
   function defaultWsUrl() {
     var host = (typeof location !== "undefined" && location.hostname) ? location.hostname : "localhost";
+    if (typeof location !== "undefined" && location.protocol === "https:") return "wss://" + location.host + "/mqtt";
     if (host === "[::1]") host = "localhost";
     return "ws://" + host + ":" + DEFAULT_WS_PORT;
   }
@@ -121,8 +122,8 @@
   // mqtt.js v5 连接参数：协议版本固定 4（MQTT 3.1.1）。
   // brokerapp 把 MinimumProtocolVersion 设为 4，只按 3.1.1 验证；关闭自动重连，
   // 让「开始观看 / 开始直播」按钮行为确定、状态栏清晰。
-  function mqttOptions(clientId) {
-    return {
+  function mqttOptions(clientId, auth) {
+    var options = {
       clientId: clientId,
       protocolVersion: 4,
       clean: true,
@@ -131,6 +132,18 @@
       reconnectPeriod: 0,
       resubscribe: false
     };
+    if (auth && (auth.username || auth.password)) {
+      if (auth.username) options.username = auth.username;
+      if (auth.password) options.password = auth.password;
+    }
+    return options;
+  }
+
+  function mqttAuthError(err) {
+    if (!err) return "";
+    if (err.code === 4) return "MQTT 用户名或密码错误，请检查账号密码";
+    if (err.code === 5) return "MQTT 未授权，请检查账号密码";
+    return "";
   }
 
   // QoS 1 发布一条信令；retain 必须为 false（合同要求）。
@@ -540,6 +553,7 @@
     formatSignal: formatSignal,
     createLogger: createLogger,
     mqttOptions: mqttOptions,
+    mqttAuthError: mqttAuthError,
     publishSignal: publishSignal,
     setStatus: setStatus,
     setBanner: setBanner,

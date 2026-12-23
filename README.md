@@ -174,3 +174,9 @@ Paho 自动化断言：`go test -race ./interop`（QoS 0/1/2、QoS 降级、reta
 ## 远程 WebRTC 实验
 
 观看端与假摄像头支持配置 STUN/TURN 和查看 ICE 候选对；操作与诊断见 [WebRTC 文档](docs/webrtc.md)，部署见 [coturn](docs/turn.md) 和 [IDC](docs/deploy-idc.md)。
+
+## 公网部署后的用法
+
+浏览器打开 `https://<域名>/`，MQTT WebSocket 地址默认是同域 `wss://<域名>/mqtt`；在观看端或 fakecam 填写 MQTT 用户名和密码。手机 App 的 broker 填 `<域名>:1883`，并填写同一账号密码。
+
+网页会将账号密码保存到浏览器 localStorage。实验时也可通过 `?u=用户名&P=密码` 填入；URL 参数会留在浏览器历史里，只在实验时使用。

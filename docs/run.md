@@ -332,3 +332,9 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 - **`go test ./...` 很慢 / 卡住**：单独跑 `go test ./broker/mqtt`、`go test ./internal/...`、`go test ./interop` 定位；
   互通脚本用 `KEEP_TMP=1` 保留日志。
 - **端口被占用**：换 `-addr :1884`（或 `:0` 让系统挑），`mqttsniff` 的 `-listen` 与客户端 `-h` 一起改。
+
+## 公网部署后的用法
+
+浏览器打开 `https://<域名>/`，MQTT WebSocket 地址默认是同域 `wss://<域名>/mqtt`；在观看端或 fakecam 填写 MQTT 用户名和密码。手机 App 的 broker 填 `<域名>:1883`，并填写同一账号密码。
+
+网页会将账号密码保存到浏览器 localStorage。实验时也可通过 `?u=用户名&P=密码` 填入；URL 参数会留在浏览器历史里，只在实验时使用。

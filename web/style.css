@@ -77,7 +77,7 @@ header.top nav {
   margin-bottom: 14px;
 }
 
-.controls-3 { grid-template-columns: minmax(220px, 1.6fr) minmax(120px, 0.6fr) auto; }
+.controls-3 { grid-template-columns: minmax(220px, 1.6fr) repeat(3, minmax(120px, 0.7fr)) auto; }
 
 .ice-config { margin-bottom: 14px; }
 
@@ -432,7 +432,7 @@ button:disabled {
 .switch input[type="checkbox"]:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .fakecam .controls {
-  grid-template-columns: minmax(220px, 1.6fr) minmax(120px, 0.6fr) auto;
+  grid-template-columns: minmax(220px, 1.6fr) repeat(3, minmax(120px, 0.7fr)) auto;
 }
 
 

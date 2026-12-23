@@ -14,6 +14,8 @@
   var $ = function (id) { return document.getElementById(id); };
 
   var wsInput = $("wsUrl");
+  var mqttUsername = $("mqttUsername");
+  var mqttPassword = $("mqttPassword");
   var camInput = $("camId");
   var stunUrlsInput = $("stunUrls");
   var turnUrlsInput = $("turnUrls");
@@ -69,6 +71,18 @@
 
   wsInput.value = L.urlParam("ws") || L.defaultWsUrl();
   camInput.value = L.urlParam("cam") || "phone";
+  var authKey = "mqttlab.auth.v1";
+  var savedAuth = L.loadIcePrefs(authKey) || {};
+  var urlUser = L.urlParam("u");
+  var urlPassword = L.urlParam("P");
+  mqttUsername.value = urlUser !== null ? urlUser : (savedAuth.username || "");
+  mqttPassword.value = urlPassword !== null ? urlPassword : (savedAuth.password || "");
+  function saveAuth() {
+    L.saveIcePrefs(authKey, { username: mqttUsername.value, password: mqttPassword.value });
+  }
+  [mqttUsername, mqttPassword].forEach(function (el) { el.addEventListener("input", saveAuth); });
+  saveAuth();
+
 
   // ICE 服务器配置：localStorage 持久化；旧的 ?stun=... 参数仍兼容（覆盖 STUN 多行框）。
   var savedIce = L.loadIcePrefs(ICE_STORAGE_KEY);
@@ -125,7 +139,7 @@
     fakecamLink.title = "假摄像头必须用 localhost 打开（安全上下文才允许网页摄像头）";
   }
 
-  logger.sys("网页观看端已加载。默认 WS = " + L.defaultWsUrl() + "（页面所在主机 + " + L.DEFAULT_WS_PORT + " 端口）");
+  logger.sys("网页观看端已加载。默认 WS = " + L.defaultWsUrl() + "（HTTPS 同域 /mqtt；HTTP 使用 8086 端口）");
   logger.sys("MQTT 协议版本固定 3.1.1（protocolVersion=4）；信令 QoS 1、retain=false");
 
   startBtn.addEventListener("click", function () { startViewing(); });
@@ -202,7 +216,7 @@
     var clientId = "viewer-" + camId + "-" + viewerId;
     var client;
     try {
-      client = window.mqtt.connect(wsUrl, L.mqttOptions(clientId));
+      client = window.mqtt.connect(wsUrl, L.mqttOptions(clientId, { username: mqttUsername.value, password: mqttPassword.value }));
     } catch (err) {
       failStart(session, "创建 MQTT 客户端失败：" + errText(err));
       return;
@@ -238,6 +252,12 @@
 
     client.on("error", function (err) {
       if (state.session !== session) return;
+      var authError = L.mqttAuthError(err);
+      if (authError) {
+        failStart(session, authError);
+        L.setStatus(mqttStatusEl, authError, "bad");
+        return;
+      }
       logger.err("MQTT 错误：" + errText(err));
       L.setStatus(mqttStatusEl, "错误", "bad");
       showError("MQTT 连接错误：" + errText(err) + "（检查 mqttd 是否启用了 -ws-addr，以及 WS 地址/防火墙）");
@@ -730,6 +750,8 @@
 
   function setControlsEnabled(enabled) {
     wsInput.disabled = !enabled;
+    mqttUsername.disabled = !enabled;
+    mqttPassword.disabled = !enabled;
     camInput.disabled = !enabled;
     stunUrlsInput.disabled = !enabled;
     turnUrlsInput.disabled = !enabled;
