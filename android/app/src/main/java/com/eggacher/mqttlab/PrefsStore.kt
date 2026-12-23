@@ -79,6 +79,11 @@ class PrefsStore(context: Context) {
 
     fun savePublishRetain(value: Boolean) = prefs.edit().putBoolean(KEY_PUB_RETAIN, value).apply()
 
+    fun loadLiveCamId(default: String): String =
+        prefs.getString(KEY_LIVE_CAM_ID, default) ?: default
+
+    fun saveLiveCamId(value: String) = prefs.edit().putString(KEY_LIVE_CAM_ID, value).apply()
+
     private companion object {
         const val KEY_HOST = "host"
         const val KEY_PORT = "port"
@@ -100,5 +105,6 @@ class PrefsStore(context: Context) {
         const val KEY_PUB_PAYLOAD = "publish_payload"
         const val KEY_PUB_QOS = "publish_qos"
         const val KEY_PUB_RETAIN = "publish_retain"
+        const val KEY_LIVE_CAM_ID = "live_cam_id"
     }
 }

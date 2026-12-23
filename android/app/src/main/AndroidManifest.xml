@@ -4,6 +4,19 @@
     <!-- MQTT over TCP 需要网络权限 -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- 直播页（WebRTC 摄像头端）：相机采集、麦克风采集、音频路由调整 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <!-- 相机不是必需的（没有相机的设备也能装 App，只是直播页会报错） -->
+    <uses-feature
+        android:name="android.hardware.camera.any"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+
     <!-- usesCleartextTraffic=true：实验用明文 TCP（tcp://），不走 TLS；
          allowBackup=false：SharedPreferences 里存了 MQTT 密码，禁止 Auto Backup 带入云备份 -->
     <application

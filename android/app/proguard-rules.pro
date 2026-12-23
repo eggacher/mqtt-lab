@@ -11,6 +11,11 @@
 -keep class io.reactivex.** { *; }
 -keep class org.reactivestreams.** { *; }
 
+# WebRTC（io.getstream:stream-webrtc-android）：org.webrtc.* 通过 JNI 反射调用，
+# 方法名/字段名不能混淆（AAR 自带同样的 consumer 规则，这里显式写一份保证可见）。
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**
+
 -dontwarn io.netty.**
 -dontwarn com.hivemq.**
 -dontwarn org.slf4j.**

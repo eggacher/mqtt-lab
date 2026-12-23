@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import com.eggacher.mqttlab.webrtc.WebrtcController
+import com.eggacher.mqttlab.webrtc.WebrtcSignaling
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -95,6 +97,29 @@ class MqttLabViewModel(app: Application) : AndroidViewModel(app) {
         prefs.savePublishRetain(value)
     }
 
+    // ------------------------------------------------------------------
+    // 直播页（WebRTC 摄像头端）
+    // ------------------------------------------------------------------
+
+    /** 直播页的 camId（默认 phone），会记住上次输入。 */
+    var liveCamId by mutableStateOf(
+        prefs.loadLiveCamId(WebrtcSignaling.DEFAULT_CAM_ID)
+            .takeIf { WebrtcSignaling.isValidCamId(it) } ?: WebrtcSignaling.DEFAULT_CAM_ID
+    )
+        private set
+
+    private val webrtcLazy = lazy {
+        // 只在直播页首次使用时创建；PeerConnectionFactory 在真正开播时才初始化
+        WebrtcController(getApplication<Application>().applicationContext, manager)
+    }
+
+    val webrtc: WebrtcController by webrtcLazy
+
+    fun updateLiveCamId(value: String) {
+        liveCamId = value
+        prefs.saveLiveCamId(value)
+    }
+
     fun connect() {
         val f = form
         prefs.saveConnectionForm(f)
@@ -119,6 +144,10 @@ class MqttLabViewModel(app: Application) : AndroidViewModel(app) {
     fun clearMessages() = manager.clearMessages()
 
     override fun onCleared() {
+        // App 退出：先释放直播页的 WebRTC（PeerConnectionFactory + 共享 EglBase），再断开 MQTT
+        if (webrtcLazy.isInitialized()) {
+            webrtc.release()
+        }
         manager.shutdown()
         super.onCleared()
     }

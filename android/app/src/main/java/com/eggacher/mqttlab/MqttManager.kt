@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletionException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -47,6 +48,14 @@ class MqttManager {
 
     private val _publishResult = MutableStateFlow<PublishUiResult?>(null)
     val publishResult: StateFlow<PublishUiResult?> = _publishResult.asStateFlow()
+
+    /**
+     * 按主题前缀分发的入站消息处理器（直播信令用）。
+     *
+     * 命中前缀的入站消息只交给处理器、**不进**消息时间线（避免 SDP/candidate 刷屏）；
+     * 没命中任何处理器的消息仍然跟以前一样进时间线。
+     */
+    private val topicHandlers = CopyOnWriteArrayList<TopicHandler>()
 
     private val stateLock = Any()
     private val messageId = AtomicLong(0)
@@ -317,6 +326,10 @@ class MqttManager {
         }
     }
 
+    /** 当前是否已连上 broker（CONNECTED）。直播页用来判断能不能开播。 */
+    val isConnected: Boolean
+        get() = client?.state?.isConnected == true
+
     fun reportLocalError(message: String) {
         _connection.value = ConnectionUiState(
             status = ConnectionStatus.Disconnected,
@@ -422,6 +435,22 @@ class MqttManager {
                 )
             }
         }
+    }
+
+    /**
+     * 按主题前缀注册入站消息处理器（直播信令使用前缀 `webrtc/`）。
+     *
+     * 同一个前缀重复注册会替换旧处理器；处理器在 HiveMQ 的 Netty 线程上被调用，
+     * 抛出的异常会被捕获并记日志，不会断开连接。
+     */
+    fun addTopicHandler(prefix: String, handler: (topic: String, payload: ByteArray) -> Unit) {
+        if (prefix.isEmpty()) return
+        topicHandlers.removeAll { it.prefix == prefix }
+        topicHandlers.add(TopicHandler(prefix, handler))
+    }
+
+    fun removeTopicHandler(prefix: String) {
+        topicHandlers.removeAll { it.prefix == prefix }
     }
 
     fun unsubscribe(filter: String) {
@@ -539,6 +568,42 @@ class MqttManager {
         }
     }
 
+    /**
+     * 发布原始字节（不走发布页的 PublishUiResult，也不写消息时间线）。
+     *
+     * 直播信令专用：payload 是 UTF-8 JSON 字节，QoS 1、retain=false。
+     * 结果通过 [onResult] 回调：error 为 null 表示已收到 PUBACK。
+     */
+    fun publishRaw(
+        topic: String,
+        payload: ByteArray,
+        qos: Int,
+        retain: Boolean,
+        onResult: (Throwable?) -> Unit = {},
+    ) {
+        val t = topic.trim()
+        if (t.isEmpty()) {
+            onResult(IllegalArgumentException("Topic 不能为空"))
+            return
+        }
+        val c = client
+        if (c == null || !c.state.isConnected) {
+            onResult(IllegalStateException("未连接 broker"))
+            return
+        }
+        try {
+            c.publishWith()
+                .topic(t)
+                .payload(payload)
+                .qos(qosOf(qos))
+                .retain(retain)
+                .send()
+                .whenComplete { _, error -> onResult(if (error == null) null else unwrap(error) ?: error) }
+        } catch (t: Throwable) {
+            onResult(unwrap(t) ?: t)
+        }
+    }
+
     // ------------------------------------------------------------------
     // 收包与时间线
     // ------------------------------------------------------------------
@@ -550,8 +615,15 @@ class MqttManager {
         } catch (_: Throwable) {
             "(未知 topic)"
         }
+        val rawPayload = try {
+            publish.payloadAsBytes
+        } catch (_: Throwable) {
+            ByteArray(0)
+        }
+        // 先看有没有注册的前缀处理器（直播信令）：命中就不进时间线
+        if (dispatchToTopicHandlers(topic, rawPayload)) return
         val payload = try {
-            String(publish.payloadAsBytes, StandardCharsets.UTF_8)
+            String(rawPayload, StandardCharsets.UTF_8)
         } catch (_: Throwable) {
             ""
         }
@@ -578,6 +650,22 @@ class MqttManager {
                 note = if (retain) "broker 投递的保留消息（RETAIN=1）" else null,
             )
         )
+    }
+
+    /** 返回 true 表示至少有一个处理器消费了这条消息（不进消息时间线）。 */
+    private fun dispatchToTopicHandlers(topic: String, payload: ByteArray): Boolean {
+        var consumed = false
+        for (handler in topicHandlers) {
+            if (topic == handler.prefix || topic.startsWith(handler.prefix)) {
+                consumed = true
+                try {
+                    handler.onMessage(topic, payload)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "主题处理器异常（$topic）: ${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+        }
+        return consumed
     }
 
     private fun addMessage(message: TimelineMessage) {
@@ -641,6 +729,11 @@ class MqttManager {
 
     private fun qosOf(qos: Int): MqttQos =
         MqttQos.fromCode(qos.coerceIn(0, 2)) ?: MqttQos.AT_MOST_ONCE
+
+    private class TopicHandler(
+        val prefix: String,
+        val onMessage: (topic: String, payload: ByteArray) -> Unit,
+    )
 
     private companion object {
         const val TAG = "MqttManager"

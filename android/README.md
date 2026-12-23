@@ -1,8 +1,10 @@
 # MqttLab — MQTT 实验室 Android 客户端
 
 `android/` 下是一个用于学习 MQTT 3.1.1 协议的实验 App：**Kotlin + Jetpack Compose（Material 3）+ HiveMQ MQTT Client**。
-单 Activity、4 个底部 Tab（连接 / 订阅 / 发布 / 消息），连接 Go 侧基于 mochi-mqtt 的 broker（`cmd/mqttd`）或开发期桩 broker（mosquitto），
+单 Activity、5 个底部 Tab（连接 / 订阅 / 发布 / 消息 / 直播），连接 Go 侧基于 mochi-mqtt 的 broker（`cmd/mqttd`）或开发期桩 broker（mosquitto），
 把 Clean Session、Keep Alive、遗嘱（Will）、QoS 0/1/2、Retain、SUBACK 等概念直接显示在界面上。
+第 5 个 Tab「直播」把手机变成 **WebRTC 摄像头端**：媒体流走 WebRTC（同一 Wi-Fi，不需要 STUN/TURN），信令复用现有 MQTT 连接，
+电脑浏览器里就能看到手机摄像头的画面（浏览器观看端见仓库的 `web/`，命令行验证用 `cmd/webrtcprobe`）。
 
 - 应用名：`MqttLab`
 - 包名：`com.eggacher.mqttlab`
@@ -48,6 +50,132 @@
 - **收到的保留消息**（`RETAIN=1`）有醒目样式：琥珀色卡片边框 + `★ 保留消息` 标记 + 说明文字
 - 「清空」按钮
 
+### 5. 直播页（WebRTC 摄像头端）
+
+电脑浏览器里看手机摄像头的方案：**WebRTC 传输视频 + MQTT 传输信令**（同一 Wi-Fi，不配 STUN/TURN）。
+
+**功能**
+
+- 顶部状态卡：`Disconnected · 空闲` / `Waiting · 直播中 · 等待观看端` / `Connecting · 连接中…` /
+  `Connected · 观看中`（显示 `viewerId` 与连接时长）/ `错误`（含原因），第二行显示 `camId`、麦克风状态与最近一次事件
+- 本地预览：`libwebrtc` 的 `SurfaceViewRenderer`（全局共享一个 `EglBase`，放在 16:9 的方框里）
+- 控件：
+  - **camId** 输入（默认 `phone`，必须匹配 `[a-z0-9-]{1,32}`，会记到 `SharedPreferences`；开播后不可改）
+  - **开始直播** 开关：打开 → 开始采集 + 本地预览 + 订阅 `webrtc/{camId}/cmd`（QoS 1，登记进「订阅」页列表）；关闭 → 给观看端发 `bye`、退订、停止采集、释放 `PeerConnection`
+  - **麦克风** 开关（默认关）：打开后收到 offer 时会多挂一条音频轨道（Opus）；观看中切换只 `setEnabled(false/true)`，不重新协商
+  - **切换前/后置摄像头** 按钮（观看中可用，`CameraVideoCapturer.switchCamera`，不断流）
+- 未连接 broker 时点开关会直接拒绝并提示；camId 非法会在输入框下标红并拒绝开播
+- 采集参数：默认后置摄像头，`1280×720@30fps`（libwebrtc 自带 `Camera2Enumerator` + `CameraVideoCapturer` + `SurfaceTextureHelper`，不引 CameraX）
+
+**权限**
+
+- `CAMERA`（必需）、`RECORD_AUDIO`（开麦克风时）、`MODIFY_AUDIO_SETTINGS`（音频路由，普通权限）
+- 运行时用 `ActivityResultContracts.RequestMultiplePermissions` 申请；拒绝时状态栏给出提示（相机被拒 → 无法开播；麦克风被拒 → 本次不带声音）
+
+**信令协议要点**（与网页观看端 / `cmd/webrtcprobe` 共用的合同，字段名逐字一致）
+
+| 主题 | 方向 | 谁订阅 | QoS |
+|---|---|---|---|
+| `webrtc/{camId}/cmd` | 观看端 → 摄像头端 | 摄像头端（App） | 1 |
+| `webrtc/{camId}/event` | 摄像头端 → 观看端 | 观看端 | 1 |
+
+全部 `retain=false`，payload 是 UTF-8 JSON，每条都带 `v(=1)`、`type`、`from`，`to` 指明接收方：
+
+```json
+{"v":1,"type":"offer","from":"<viewerId>","sdp":"<SDP 原文>"}
+{"v":1,"type":"answer","from":"<camId>","to":"<viewerId>","sdp":"<SDP 原文>"}
+{"v":1,"type":"candidate","from":"<viewerId|camId>","to":"<camId|viewerId>","candidate":"<cand>","sdpMid":"<mid|null>","sdpMLineIndex":0}
+{"v":1,"type":"bye","from":"<谁发的>","to":"<谁收的>","reason":"<可选>"}
+{"v":1,"type":"state","from":"<camId>","to":"<viewerId>","value":"connecting|connected|closed|error","detail":"<可选>"}
+```
+
+摄像头端（App）的行为：
+
+1. 打开开关 → 开始采集 + 预览 + 订阅 `webrtc/{camId}/cmd`（QoS 1）
+2. 收到 `offer` → 若已有观看端，先给它发 `bye(reason=replaced)` 并关掉旧 PC（**同一时刻只支持一个观看端**）
+   → 新建 `RTCPeerConnection`（Unified Plan）→ 加视频轨道（麦克风开着时加音频轨道）
+   → `setRemoteDescription(offer)` → `createAnswer` → `setLocalDescription` → 发 `answer`
+   → 发 `state=connecting` → trickle `candidate`（answer 发出前攒下的候选在 answer 之后补发）
+3. ICE `CONNECTED/COMPLETED` → 发 `state=connected`；`FAILED` → `state=error`；`CLOSED` / 断开 5 秒未恢复 → 发 `state=closed`，释放 PC 回到等待状态
+4. 收到 `candidate`（`to` 是 camId）→ `addIceCandidate`（`remoteDescription` 未设置完时先缓冲）
+5. 收到 `bye` → 关 PC；关开关 → 给当前观看端发 `bye(reason=stopped)`、退订、停采集、释放 PC
+6. 信令**不进**「消息」时间线：`MqttManager` 按 `webrtc/` 前缀把入站消息交给 `WebrtcController`，不再写入时间线；
+   「订阅」页里可以正常看到 `webrtc/phone/cmd` 这条订阅及其 `SUBACK`
+
+**实现结构**
+
+- `MqttManager` 新增三个最小通用能力：`publishRaw(topic, payloadBytes, qos, retain, onResult)`（不进发布页结果、不进时间线）、
+  `addTopicHandler(prefix, handler)` / `removeTopicHandler(prefix)`（按主题前缀分发入站消息，命中后不进时间线）、`isConnected`
+- `webrtc/WebrtcSignaling.kt`：协议编解码（`org.json`，不引 kotlinx.serialization）
+- `webrtc/WebrtcController.kt`：PeerConnection 生命周期 + 采集 + 预览 + 信令收发；**所有 PeerConnection 操作串行在主线程执行**
+  （HiveMQ 的入站回调、libwebrtc 的 `SdpObserver` / `PeerConnection.Observer` 回调先 `post` 到主线程，避免在 signaling 线程里重入 `createAnswer`）；
+  日志 tag `WebrtcController`
+- `PeerConnectionFactory` 在直播页首次开播时初始化，App 退出（`ViewModel.onCleared`）时连共享 `EglBase` 一起释放
+- 旋转/后台：`Activity` 会重建，但 `WebrtcController` 在 `ViewModel` 里存活 → PC 不断；切后台（`ON_STOP`）只 `stopCapture()`，
+  回前台（`ON_START`）恢复采集并把新的 `SurfaceViewRenderer` 重新挂到视频轨道上
+
+**用 `cmd/webrtcprobe` 验证（没有浏览器时）**
+
+`webrtcprobe` 是命令行观看端（`github.com/pion/webrtc/v4` + paho）：按协议发 offer / candidate，收 answer / candidate，
+统计 `-dur` 时间内的视频 RTP 包数、帧数与分辨率，退出码 0/1 表示成功/失败。
+
+```bash
+# 1) Mac 上起 broker（与网页观看端共用一个 broker）
+./bin/mqttd -addr :1883 -debug
+
+# 2) 手机连同一 Wi-Fi，App 「连接」页填 Mac 的局域网 IP（如 192.168.2.16:1883），点 Connect
+#    —— 媒体流走 Wi-Fi，adb reverse 只对连 broker 有用，对媒体无效
+
+# 3) 手机「直播」页打开「开始直播」开关（会申请相机权限；默认后置 1280×720@30fps）
+
+# 4) Mac 上跑探针（也可以同时开一个 mqttc sub 看信令流）
+./bin/mqttc sub -h 127.0.0.1:1883 -t 'webrtc/#' -q 1 -v
+./bin/webrtcprobe -h 127.0.0.1:1883 -cam phone -dur 10s
+```
+
+探针预期输出（节选）：
+
+```text
+17:20:35.191189 webrtcprobe 启动：broker=tcp://127.0.0.1:1883 camId=phone viewerId=190a4bd0 dur=10s
+17:20:35.195970 → offer to=webrtc/phone/cmd（5023 chars），等待 answer…
+17:20:35.436123 ← answer from=phone（2680 chars）
+17:20:35.436691 ← state value=connecting detail=
+17:20:35.436715 ← candidate from=phone candidate:1942214022 1 udp 2122260223 192.168.2.15 48933 typ host ...
+17:20:35.437071 ICE 状态：checking
+17:20:35.465962 ICE 已连接，开始统计 10s 内的视频 RTP 包…
+17:20:35.508237 ← state value=connected detail=
+17:20:35.652758 ontrack：收到远端 video 轨道 codec=video/VP8 ssrc=2956428009
+
+================ webrtcprobe 结果 ================
+broker             : tcp://127.0.0.1:1883
+camId / viewerId   : phone / 190a4bd0
+收到 answer        : true
+SDP 视频编码器     : VP8, rtx, H264, H265, AV1, VP9
+分辨率（从 SDP 读）: SDP 中未携带分辨率（标准 WebRTC SDP 无 imageattr），由 RTP 关键帧兜底解析
+分辨率（RTP 关键帧）: 270x480
+ICE 已连接         : true
+统计时长           : 10.00s
+视频 RTP 包数      : 280（162217 字节，约 28.0 包/秒）
+视频帧数（VP8 起始包）: 188（约 18.8 帧/秒，关键帧 2）
+音频 RTP 包数      : 0
+远端 candidate 数  : 1
+getStats（视频入站）: packetsReceived=255 bytesReceived=153281 packetsLost=0 framesDecoded=0 framesRendered=0 framesDropped=0 frameSize=0x0
+state 消息         : connecting → connected
+收到 bye           : false
+结果               : 成功（连接成功并收到视频 RTP 包）
+=================================================
+```
+
+> `pion/webrtc` 不做解码，所以 `getStats` 里 `framesDecoded/frameSize` 恒为 0（探针把能拿到的都打印出来），
+> 真实帧数用 VP8 载荷描述符的起始包（S 位）统计，分辨率用 VP8 关键帧头解析（暗场景下 libwebrtc 会按带宽自适应降到 270×480/540×960，亮场景会回到 720p）。
+
+其他可验证的行为：
+
+- **单观看端替换**：探针 A 连接中，再起一个探针 B → A 收到 `← bye from=phone to=<A> reason=replaced` 并提前结束（退出码仍为 0，因为已经收到视频包），B 正常收流
+- **关闭开关**：探针运行中关掉「开始直播」→ 探针输出 `← bye from=phone to=<viewer> reason=stopped`，`收到 bye : true（reason=stopped）`
+- **切前摄**：探针运行中点「切换到前置摄像头」→ App 日志 `切换摄像头完成：front=true`，探针不断流、继续累计包数
+- **切后台 / 旋转**：App 日志 `切后台：已暂停相机采集（PeerConnection 保持）` → `回前台：已恢复相机采集`，探针期间不断流（只丢少量包）
+
 ## 工程与版本
 
 | 项 | 版本 / 位置 |
@@ -58,6 +186,8 @@
 | Kotlin Compose 编译器插件 | 2.2.10 |
 | Compose BOM | 2025.12.01（Material 3 1.4.0） |
 | HiveMQ MQTT Client | 1.4.2 |
+| WebRTC（直播页） | `io.getstream:stream-webrtc-android:1.3.10`（Maven Central 预编译 libwebrtc，旧的 `org.webrtc:google-webrtc` 已不可用） |
+| 探针 `cmd/webrtcprobe` | `github.com/pion/webrtc/v4` v4.2.30（观看端）+ 已有 paho |
 | Android SDK | `/Users/<你>/Library/Android/sdk`，写在 `android/local.properties`（已 gitignore，不入库） |
 
 > `settings.gradle.kts` 把阿里云公共镜像放在 `google()` / `mavenCentral()` **之前**：Gradle 只在上游仓库返回 404 时才试下一个仓库，
@@ -71,7 +201,9 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ./gradlew :app:assembleDebug
 ```
 
-产物：`android/app/build/outputs/apk/debug/app-debug.apk`（约 14 MB，不提交到 git）。
+产物：`android/app/build/outputs/apk/debug/app-debug.apk`（约 **55 MB**，不提交到 git）。
+引入 libwebrtc 后 APK 从约 14 MB 涨到 55 MB（debug）/ 44 MB（release 未签名）——4 个 ABI 的 `libjingle_peerconnection_so.so` 就占了约 43 MB。
+如果在意体积，可以在 `android/app/build.gradle.kts` 里用 `ndk { abiFilters += listOf("arm64-v8a") }` 只打真机 ABI（约省 30 MB，本仓库为兼容模拟器没有开）。
 
 如果 `local.properties` 不存在（换机器时），手动创建：
 
@@ -79,7 +211,7 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 sdk.dir=/Users/<你>/Library/Android/sdk
 ```
 
-Release 构建（R8 混淆 + 资源压缩，验证 HiveMQ/Netty 的 keep 规则）：
+Release 构建（R8 混淆 + 资源压缩，验证 HiveMQ/Netty 与 `org.webrtc.**` 的 keep 规则）：
 
 ```bash
 ./gradlew :app:assembleRelease
@@ -154,6 +286,35 @@ docker rm -f mqttlab-mosquitto
 - 取消订阅 / 重新添加订阅：订阅列表与 SUBACK 状态正确更新
 - `./gradlew :app:assembleRelease` R8 混淆构建成功（HiveMQ/Netty keep 规则生效）
 
+### 直播页真机验证（探针，无浏览器）
+
+验证环境：手机与 Mac（`192.168.2.16`）连同一个 Wi-Fi，手机上次拿到 `192.168.2.15`；App 「连接」页填 `192.168.2.16:1883`；
+Mac 上跑 `./bin/mqttd -addr :1883 -debug`，观看端用 `./bin/webrtcprobe -h 127.0.0.1:1883 -cam phone -dur 10s`（媒体流走 Wi-Fi，媒体 UDP 直连手机 `192.168.2.15`）。
+
+| # | 验证项 | 结果 | 证据 |
+|---|---|---|---|
+| ① | 直播页空闲 | ✅ 状态卡 `Disconnected · 空闲`，预览区提示未开启，开关关闭 | `docs/screenshots/webrtc-01-idle.png` |
+| ② | 打开「开始直播」开关（首次弹相机权限） | ✅ `Waiting · 直播中 · 等待观看端`，预览出现本地画面，日志 `直播已开始 camId=phone ... 订阅=webrtc/phone/cmd` | `docs/screenshots/webrtc-02-preview.png` |
+| ③ | 探针发 offer → 手机 answer → ICE 连上 | ✅ 探针 `收到 answer : true`、`state 消息: connecting → connected`，10s 收到 **280** 个视频 RTP 包 / 188 帧（VP8）；App 状态卡变绿 `Connected · 观看中`，显示 `viewerId=4e679a46` 与连接时长 | `docs/screenshots/webrtc-03-watching.png` |
+| ④ | 观看中切前置摄像头，探针仍正常 | ✅ App 日志 `切换摄像头完成：front=true`，状态不断流；探针 22s 收到 **1335** 包 / 500 帧，分辨率自适应到 540×960 | `docs/screenshots/webrtc-04-front-camera.png` |
+| ⑤ | 关闭开关，探针收到 bye | ✅ 探针输出 `← bye from=phone to=890b0602 reason=stopped`、`收到 bye : true（reason=stopped）`；App 回到 `空闲 · 已关闭直播（已退订 webrtc/phone/cmd）` | `docs/screenshots/webrtc-05-stopped-bye.png` |
+| ⑥ | 单观看端替换 | ✅ 探针 A 连接中再起探针 B → A 收到 `← bye from=phone ... reason=replaced` 并提前结束（已收 380 包）；B 正常连接收 **1454** 包 | 探针 A/B 输出（见 PR 描述） |
+| ⑦ | 信令不进消息时间线 + 订阅可见 | ✅ 「消息」页共 0 条；「订阅」页有 `webrtc/phone/cmd` → `SUBACK: 授予 QoS 1（请求 QoS 1）` | `docs/screenshots/webrtc-06-subscription.png`、`docs/screenshots/webrtc-07-timeline-clean.png` |
+| ⑧ | 切后台 / 旋转后保持 | ✅ 日志 `切后台：已暂停相机采集（PeerConnection 保持）` → `回前台：已恢复相机采集`，预览重新绑定；期间探针不断流 | `docs/screenshots/webrtc-08-rotated.png` |
+| ⑨ | 麦克风开关 | ✅ 打开麦克风（授权 RECORD_AUDIO）后探针 `ontrack：audio 轨道 codec=audio/opus`，8s 收到 **383** 个音频 RTP 包 | 探针输出（见 PR 描述） |
+
+`./bin/mqttc sub -t 'webrtc/#' -q 1 -v` 看到的信令流（一次完整会话，字段与合同一致）：
+
+```text
+webrtc/phone/cmd   qos=1 retain=false type=offer     from=4e679a46 to=-        sdp=5023chars
+webrtc/phone/cmd   qos=1 retain=false type=candidate from=4e679a46 to=phone     candidate:2635326945 1 udp ... 192.168.2.16 63989 typ host
+webrtc/phone/event qos=1 retain=false type=answer    from=phone    to=4e679a46  sdp=2677chars
+webrtc/phone/event qos=1 retain=false type=state     from=phone    to=4e679a46  value=connecting
+webrtc/phone/event qos=1 retain=false type=candidate from=phone    to=4e679a46  candidate:1761837873 1 udp ... 192.168.2.15 40587 typ host
+webrtc/phone/event qos=1 retain=false type=state     from=phone    to=4e679a46  value=connected
+webrtc/phone/cmd   qos=1 retain=false type=bye       from=4e679a46 to=phone     reason=probe-exit
+```
+
 ## 截图
 
 | 连接成功 | 订阅 + SUBACK | 收到消息 |
@@ -172,27 +333,45 @@ docker rm -f mqttlab-mosquitto
 |---|---|---|
 | ![](docs/screenshots/07-message-detail.png) | ![](docs/screenshots/08-reconnecting.png) | ![](docs/screenshots/09-disconnected-manual.png) |
 
+直播页（WebRTC 摄像头端，`cmd/webrtcprobe` 真机验证）：
+
+| 空闲 | 开始直播（预览） | 观看中 |
+|---|---|---|
+| ![](docs/screenshots/webrtc-01-idle.png) | ![](docs/screenshots/webrtc-02-preview.png) | ![](docs/screenshots/webrtc-03-watching.png) |
+
+| 切前置摄像头（探针仍正常） | 关闭开关（探针收到 bye） | 订阅列表里的 webrtc/phone/cmd |
+|---|---|---|
+| ![](docs/screenshots/webrtc-04-front-camera.png) | ![](docs/screenshots/webrtc-05-stopped-bye.png) | ![](docs/screenshots/webrtc-06-subscription.png) |
+
+| 消息时间线（信令不进时间线） | 横屏旋转后保持推流 |
+|---|---|
+| ![](docs/screenshots/webrtc-07-timeline-clean.png) | ![](docs/screenshots/webrtc-08-rotated.png) |
+
 ## 代码结构
 
 ```
 android/
 ├── app/
-│   ├── build.gradle.kts              # minSdk 26 / compileSdk 36 / Compose / HiveMQ 1.4.2
-│   ├── proguard-rules.pro            # HiveMQ / Netty / RxJava keep 规则（release R8）
+│   ├── build.gradle.kts              # minSdk 26 / compileSdk 36 / Compose / HiveMQ 1.4.2 / stream-webrtc-android 1.3.10
+│   ├── proguard-rules.pro            # HiveMQ / Netty / RxJava / org.webrtc keep 规则（release R8）
 │   └── src/main/
-│       ├── AndroidManifest.xml       # INTERNET + usesCleartextTraffic=true
+│       ├── AndroidManifest.xml       # INTERNET + CAMERA/RECORD_AUDIO/MODIFY_AUDIO_SETTINGS + usesCleartextTraffic=true
 │       └── java/com/eggacher/mqttlab/
 │           ├── MainActivity.kt       # 单 Activity + Compose
-│           ├── MqttLabViewModel.kt   # 表单/草稿状态 + SharedPreferences
+│           ├── MqttLabViewModel.kt   # 表单/草稿状态 + SharedPreferences + WebrtcController
 │           ├── PrefsStore.kt         # SharedPreferences 读写
-│           ├── MqttManager.kt        # HiveMQ 3.1.1 连接、订阅、发布、收包与状态机
-│           ├── Models.kt             # UI 数据模型
+│           ├── MqttManager.kt        # HiveMQ 3.1.1 连接、订阅、发布、收包、主题前缀分发与状态机
+│           ├── Models.kt             # UI 数据模型（含 LiveUiState / LivePhase）
+│           ├── webrtc/
+│           │   ├── WebrtcSignaling.kt    # 信令协议编解码（org.json）
+│           │   └── WebrtcController.kt   # PeerConnection 生命周期 + 采集 + 预览 + 共享 EglBase
 │           └── ui/
-│               ├── MqttLabApp.kt     # 顶部状态条 + 底部 4 Tab
+│               ├── MqttLabApp.kt     # 顶部状态条 + 底部 5 Tab + 前后台切换
 │               ├── ConnectionScreen.kt
 │               ├── SubscribeScreen.kt
 │               ├── PublishScreen.kt
 │               ├── MessagesScreen.kt
+│               ├── LiveScreen.kt     # 第 5 个 Tab：直播（WebRTC 摄像头端）
 │               ├── Components.kt     # 状态条、QoS 选择器、Badge、时间格式化
 │               └── theme/Theme.kt
 ├── dev/mosquitto.conf                # 开发期桩 broker 配置
@@ -202,6 +381,24 @@ android/
 ```
 
 ## 已知限制
+
+### 直播页（WebRTC）
+
+- **同一时刻只支持一个观看端**：新的 `offer` 到达时会给旧观看端发 `bye(reason=replaced)` 并关掉旧 PC；不做多观看端/合流。
+- **仅局域网**：不配 STUN/TURN。手机和电脑必须在同一网段，路由器不能开「AP 隔离」（有线/无线隔离、访客 Wi-Fi 也会挡）；
+  手机开热点时电脑连热点也能通。`adb reverse` 只对连 broker 有用，**对媒体流无效**（媒体是手机 → 电脑的 UDP 直连）。
+  电脑防火墙（macOS 入站防火墙）需要放行 `webrtcprobe`/浏览器的 UDP 端口。
+- **APK 体积**：libwebrtc 带来 4 个 ABI 的 `.so`，debug APK 从约 14 MB 涨到约 55 MB、release 约 44 MB；
+  可以用 `ndk { abiFilters += listOf("arm64-v8a") }` 只保留真机 ABI。安装后首次进入直播页会加载 `.so`，有短暂延迟。
+- **采集分辨率与发送分辨率不同**：采集固定 `1280×720@30fps`，但 libwebrtc 的带宽自适应/质量缩放器会根据画面内容与码率降分辨率
+  （暗场景下实测降到 270×480 / 540×960，亮场景会回到更高分辨率）；发送码率限制在 300 kbps – 2.5 Mbps。
+- **没有前台服务 / 后台不采集**：切后台（`ON_STOP`）会主动 `stopCapture()`（Android 会收回相机），只保留 PeerConnection；
+  回前台恢复采集后画面可能中断一两秒（探针会看到少量丢包）。App 被系统杀掉时推流直接结束（不发 bye）。
+- **麦克风中途打开要对端重连**：offer 里有没有音频轨道在收到 offer 时就定了；观看中打开麦克风只对下一位观看端生效（状态栏会提示）。
+- **探针不解码**：`cmd/webrtcprobe` 只统计 RTP（pion 不做解码，`getStats` 的 `framesDecoded/frameSize` 恒为 0），
+  帧数按 VP8 起始包统计、分辨率按 VP8 关键帧头解析，所以只能看到 VP8 的分辨率；浏览器观看端才是最终画面验收。
+
+### 其他
 
 - **没有前台服务**：App 只在前台保持连接；切到后台后系统可能冻结或回收进程，连接会断开（Clean Session=true 时重新打开 App 需重新连接）。
 - **不显示 packet identifier**：HiveMQ 的 MQTT 3.1.1 公共 API（`Mqtt3Publish`）没有暴露 PUBLISH 报文的 packet identifier，因此 QoS 1/2 发布结果展示的是确认结果（收到 PUBACK / 完成 PUBREC→PUBREL→PUBCOMP）或错误信息，而不是 packet id。
