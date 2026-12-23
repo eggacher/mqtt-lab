@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -32,6 +33,19 @@ func (b *safeBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// waitContains 等待并发日志缓冲里出现 sub，最多等 timeout。
+func waitContains(t *testing.T, buf *safeBuffer, sub string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), sub) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("等待日志出现 %q 超时，当前日志:\n%s", sub, buf.String())
 }
 
 // TestSniffProxyPrintsPackets 起真实 broker + mqttsniff 代理，用 Paho 走一遍
@@ -297,4 +311,211 @@ func TestSniffProxyPassthroughOnDecodeError(t *testing.T) {
 	if !strings.Contains(out, "raw[12]=82 0a 00 01 00 05 61 2f 23 2f 62 00") {
 		t.Errorf("日志应显示被原样转发的 SUBSCRIBE 原始字节，当前:\n%s", out)
 	}
+}
+
+// TestSniffProxyPassthroughPropagatesAbnormalClose 验证透传模式下客户端异常断开（不发 DISCONNECT，
+// 直接 conn.Close()，模拟 App 被 force-stop）时，EOF 会经代理半关闭传给 broker：
+// broker 在 1 秒内感知断开并发布遗嘱。CONNECT 的 keepalive 设为 60（mochi 超时是 90s），
+// 所以 1 秒内收到遗嘱只可能来自代理正确传递了 EOF，而不是 keepalive 超时。
+func TestSniffProxyPassthroughPropagatesAbnormalClose(t *testing.T) {
+	var brokerLog safeBuffer
+	app, err := brokerapp.New(brokerapp.Config{
+		Addr:           "127.0.0.1:0",
+		Debug:          true,
+		AllowAnonymous: true,
+		EventOut:       &brokerLog,
+		MochiLogOut:    io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("brokerapp.New: %v", err)
+	}
+	if err := app.Serve(); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	var proxyLog safeBuffer
+	p := &proxy{upstream: app.Addr(), logger: log.New(&proxyLog, "", 0)}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	go p.Serve(ln) //nolint:errcheck // listener 关闭时 Serve 返回
+	t.Cleanup(func() { ln.Close() })
+
+	// 遗嘱观察者：直连 broker，订阅 will 主题
+	watcherOpts := paho.NewClientOptions().
+		AddBroker("tcp://" + app.Addr()).
+		SetClientID("passthrough-will-watcher").
+		SetCleanSession(true).
+		SetAutoReconnect(false).
+		SetKeepAlive(30 * time.Second)
+	watcher := paho.NewClient(watcherOpts)
+	if tok := watcher.Connect(); !tok.WaitTimeout(3*time.Second) || tok.Error() != nil {
+		t.Fatalf("watcher 连接失败: %v", tok.Error())
+	}
+	defer watcher.Disconnect(100)
+	willCh := make(chan paho.Message, 1)
+	if tok := watcher.Subscribe("sniff/passthrough/will", 1, func(_ paho.Client, m paho.Message) {
+		willCh <- m
+	}); !tok.WaitTimeout(3*time.Second) || tok.Error() != nil {
+		t.Fatalf("watcher 订阅失败: %v", tok.Error())
+	}
+
+	// 客户端经 sniff 连接 broker：keepalive=60，带遗嘱
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	connect := labmqtt.NewConnect("sniff-passthrough-close")
+	connect.KeepAlive = 60
+	connect.Will = &labmqtt.Will{
+		Topic:   "sniff/passthrough/will",
+		Payload: []byte("abnormal-close"),
+		QoS:     1,
+	}
+	rawConnect, err := connect.Encode()
+	if err != nil {
+		t.Fatalf("Encode CONNECT: %v", err)
+	}
+	if _, err := conn.Write(rawConnect); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	ackPkt, _, err := labmqtt.ReadPacket(conn)
+	if err != nil {
+		t.Fatalf("读取 CONNACK 失败: %v", err)
+	}
+	if ack, ok := ackPkt.(*labmqtt.Connack); !ok || ack.ReturnCode != labmqtt.ConnackAccepted {
+		t.Fatalf("CONNACK 不符: %v", ackPkt)
+	}
+
+	// 非法 SUBSCRIBE（filter = a/#/b）触发透传；broker 回 SUBACK 0x80
+	badSubscribe := []byte{0x82, 0x0a, 0x00, 0x01, 0x00, 0x05, 'a', '/', '#', '/', 'b', 0x00}
+	if _, err := conn.Write(badSubscribe); err != nil {
+		t.Fatalf("write SUBSCRIBE: %v", err)
+	}
+	suback := make([]byte, 5)
+	if _, err := io.ReadFull(conn, suback); err != nil {
+		t.Fatalf("读取 SUBACK 失败: %v", err)
+	}
+	if want := []byte{0x90, 0x03, 0x00, 0x01, 0x80}; !bytes.Equal(suback, want) {
+		t.Fatalf("SUBACK = % X，期望 % X", suback, want)
+	}
+	waitContains(t, &proxyLog, "转为透传", 2*time.Second)
+	waitContains(t, &proxyLog, "io.Copy", 2*time.Second)
+
+	// 关键：不发 DISCONNECT，直接关闭连接（异常断开），记录时间
+	start := time.Now()
+	conn.Close()
+
+	select {
+	case m := <-willCh:
+		elapsed := time.Since(start)
+		if elapsed > time.Second {
+			t.Fatalf("broker 感知断开耗时 %s，超过 1 秒", elapsed)
+		}
+		if m.Topic() != "sniff/passthrough/will" || string(m.Payload()) != "abnormal-close" {
+			t.Fatalf("遗嘱消息不符: topic=%q payload=%q", m.Topic(), string(m.Payload()))
+		}
+		t.Logf("客户端异常关闭后 %s 内 broker 发布遗嘱（keepalive=60，不是超时）", elapsed)
+	case <-time.After(time.Second):
+		t.Fatalf("1 秒内未收到遗嘱：透传没有把客户端 EOF 传给 broker（keepalive=60 要 90s 才超时）\nbroker 日志:\n%s\n代理日志:\n%s",
+			brokerLog.String(), proxyLog.String())
+	}
+
+	// eventlog 里也应有该客户端的 DISCONNECT 事件
+	waitContains(t, &brokerLog, `event=DISCONNECT client="sniff-passthrough-close"`, time.Second)
+}
+
+// TestSniffProxyPassthroughHalfCloseToUpstream 用一个假 upstream 触发 B->C 方向的解码失败
+// （上游发来 PUBREL flags=0，违反 [MQTT-3.6.1-1]），然后客户端在透传模式下不发任何报文直接关闭。
+// 断言代理在 1 秒内把 close 以 EOF 形式传给 upstream——这条路径是原先漏掉半关闭的地方。
+func TestSniffProxyPassthroughHalfCloseToUpstream(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	upstreamEOF := make(chan time.Time, 1)
+	upstreamErr := make(chan error, 1)
+	acceptedCh := make(chan net.Conn, 1)
+	go func() {
+		c, err := upstream.Accept()
+		if err != nil {
+			return
+		}
+		acceptedCh <- c
+		defer c.Close()
+		// 0x60 = PUBREL 且 flags=0：我们的解码器要求 flags=2，会拒绝并转为透传
+		if _, err := c.Write([]byte{0x60, 0x02, 0x00, 0x01}); err != nil {
+			upstreamErr <- err
+			return
+		}
+		var buf [64]byte
+		for {
+			_, err := c.Read(buf[:])
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					upstreamEOF <- time.Now()
+				} else {
+					upstreamErr <- err
+				}
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		upstream.Close()
+		select {
+		case c := <-acceptedCh:
+			c.Close()
+		default:
+		}
+	})
+
+	var proxyLog safeBuffer
+	p := &proxy{upstream: upstream.Addr().String(), logger: log.New(&proxyLog, "", 0)}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	go p.Serve(ln) //nolint:errcheck // listener 关闭时 Serve 返回
+	t.Cleanup(func() { ln.Close() })
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// 上游发来的 4 个非法字节会被代理原样转发给客户端
+	garbage := make([]byte, 4)
+	if _, err := io.ReadFull(conn, garbage); err != nil {
+		t.Fatalf("通过代理读取上游字节失败: %v", err)
+	}
+	if !bytes.Equal(garbage, []byte{0x60, 0x02, 0x00, 0x01}) {
+		t.Fatalf("透传转发的字节不符: % X", garbage)
+	}
+	waitContains(t, &proxyLog, "无法解析", 2*time.Second)
+
+	// 客户端什么都不发，直接关闭（不发 DISCONNECT，也不发任何 MQTT 报文）
+	start := time.Now()
+	conn.Close()
+
+	select {
+	case ts := <-upstreamEOF:
+		elapsed := ts.Sub(start)
+		if elapsed > time.Second {
+			t.Fatalf("upstream 感知客户端关闭耗时 %s，超过 1 秒", elapsed)
+		}
+		t.Logf("客户端异常关闭后 %s 内 upstream 收到 EOF", elapsed)
+	case err := <-upstreamErr:
+		t.Fatalf("upstream 读取出错: %v", err)
+	case <-time.After(time.Second):
+		t.Fatalf("1 秒内 upstream 没有收到 EOF：透传没把客户端关闭传给 upstream\n代理日志:\n%s", proxyLog.String())
+	}
+	waitContains(t, &proxyLog, "代理结束", 2*time.Second)
 }

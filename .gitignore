@@ -12,3 +12,8 @@ go.work
 .idea/
 .vscode/
 *.swp
+
+# 根目录下直接 go build 产生的可执行文件
+/mqttd
+/mqttc
+/mqttsniff

@@ -184,7 +184,9 @@ flags：
 遇到无法解析的报文时，`mqttsniff` 会先打印一行
 `conn=N <dir> 无法解析: <err>，转为透传`，把已读出的原始字节原样转发给 broker，
 然后这条连接的两个方向都切换为 `io.Copy` 透传直到结束——客户端仍会收到 broker 的真实响应
-（如 `90 03 00 01 80`），抓包工具本身不改变 broker 的行为。
+（如 `90 03 00 01 80`），抓包工具本身不改变 broker 的行为。透传模式下某一端读到 EOF 时，
+代理会对目标连接做半关闭（`CloseWrite`）把 EOF 传给对端，所以客户端异常断开（例如 App 被 force-stop、
+没发 DISCONNECT）也会立刻传到 broker、触发遗嘱发布，而不是等 Keep Alive 超时。
 
 ## 5. 测试与 CI 本地等价命令
 
