@@ -87,6 +87,26 @@ fun ConnectionScreen(
         // ------------------------------------------------------------
         SectionTitle("Broker 地址")
         Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "协议",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Badge(
+                text = "tcp://",
+                background = MaterialTheme.colorScheme.primaryContainer,
+                foreground = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+            Text(
+                text = "MQTT 3.1.1 · 明文 TCP",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -122,7 +142,7 @@ fun ConnectionScreen(
                 modifier = Modifier.weight(1f),
             ) {
                 Text(
-                    text = "127.0.0.1:1883 · USB",
+                    text = "127.0.0.1:1883 USB",
                     fontSize = 12.sp,
                     maxLines = 1,
                 )
@@ -133,7 +153,7 @@ fun ConnectionScreen(
                 modifier = Modifier.weight(1f),
             ) {
                 Text(
-                    text = "192.168.2.16:1883 · Wi-Fi",
+                    text = "192.168.2.16:1883 Wi-Fi",
                     fontSize = 12.sp,
                     maxLines = 1,
                 )
