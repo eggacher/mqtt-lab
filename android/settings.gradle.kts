@@ -1,18 +1,20 @@
 pluginManagement {
     repositories {
+        // 阿里云公共镜像放在最前：Gradle 只在上游仓库返回 404 时才会尝试下一个仓库，
+        // 放在 google()/mavenCentral() 之后无法兜底网络超时/被墙，因此优先走镜像。
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
         google()
         mavenCentral()
-        // 国内网络访问 Maven Central 可能被限流，保留阿里云公共镜像作为备用源
-        maven { url = uri("https://maven.aliyun.com/repository/public") }
         gradlePluginPortal()
     }
 }
 
 dependencyResolutionManagement {
     repositories {
+        // 同上：镜像优先，未命中（404）时再回落到 google()/mavenCentral()
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
         google()
         mavenCentral()
-        maven { url = uri("https://maven.aliyun.com/repository/public") }
     }
 }
 

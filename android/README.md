@@ -1,7 +1,7 @@
 # MqttLab — MQTT 实验室 Android 客户端
 
 `android/` 下是一个用于学习 MQTT 3.1.1 协议的实验 App：**Kotlin + Jetpack Compose（Material 3）+ HiveMQ MQTT Client**。
-单 Activity、4 个底部 Tab（连接 / 订阅 / 发布 / 消息），连接 Go 侧从零实现的 broker 或开发期桩 broker（mosquitto），
+单 Activity、4 个底部 Tab（连接 / 订阅 / 发布 / 消息），连接 Go 侧基于 mochi-mqtt 的 broker（`cmd/mqttd`）或开发期桩 broker（mosquitto），
 把 Clean Session、Keep Alive、遗嘱（Will）、QoS 0/1/2、Retain、SUBACK 等概念直接显示在界面上。
 
 - 应用名：`MqttLab`
@@ -58,10 +58,10 @@
 | Kotlin Compose 编译器插件 | 2.2.10 |
 | Compose BOM | 2025.12.01（Material 3 1.4.0） |
 | HiveMQ MQTT Client | 1.4.2 |
-| Android SDK | `~/Library/Android/sdk`，写在 `android/local.properties`（已 gitignore，不入库） |
+| Android SDK | `/Users/<你>/Library/Android/sdk`，写在 `android/local.properties`（已 gitignore，不入库） |
 
-> `settings.gradle.kts` 里仓库顺序为 `google()` → `mavenCentral()` → 阿里云公共镜像备用源，
-> 这样国内网络访问 Maven Central 被限流时也能拉到依赖。
+> `settings.gradle.kts` 把阿里云公共镜像放在 `google()` / `mavenCentral()` **之前**：Gradle 只在上游仓库返回 404 时才试下一个仓库，
+> 镜像放在最后无法兜底网络超时/被墙，因此优先走镜像，未命中时再回落到官方仓库。
 
 ## 构建
 
@@ -76,8 +76,7 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 如果 `local.properties` 不存在（换机器时），手动创建：
 
 ```properties
-# 把 ~ 展开成你的用户目录绝对路径（AGP 不解析 ~）
-sdk.dir=~/Library/Android/sdk
+sdk.dir=/Users/<你>/Library/Android/sdk
 ```
 
 Release 构建（R8 混淆 + 资源压缩，验证 HiveMQ/Netty 的 keep 规则）：
@@ -211,5 +210,5 @@ android/
 - **消息时间线只在内存里**：最多保留 500 条，进程被杀后清空；不做本地持久化。
 - **Clean Session=false 的离线消息**：由 broker 缓存并在重连后投递 QoS 1/2 消息；App 端不做额外的离线队列展示，且订阅列表是进程内状态，重新打开 App 后需重新添加订阅或使用演示模式自动订阅。
 - **释放版本未签名**：仓库里不包含签名配置；`assembleRelease` 生成的未签名 APK 仅用于验证 R8 混淆可过。
-- **账号密码存储**：按实验 App 的定位，连接参数（含可选密码）明文保存在 App 私有的 SharedPreferences 中，不用于生产环境。
-- **依赖镜像**：`settings.gradle.kts` 在 Maven Central 后加了一个阿里云公共镜像作为备用源；如果网络环境不需要可自行删掉。
+- **账号密码存储与备份**：按实验 App 的定位，连接参数（含可选密码）明文保存在 App 私有的 SharedPreferences 中，不用于生产环境；`AndroidManifest.xml` 已设置 `android:allowBackup="false"`，避免 SharedPreferences 被 Auto Backup 带入云备份。
+- **依赖镜像**：`settings.gradle.kts` 把阿里云公共镜像放在 `google()` / `mavenCentral()` 之前优先使用；如果网络环境不需要可自行删掉或调整顺序。
