@@ -17,6 +17,8 @@
   var $ = function (id) { return document.getElementById(id); };
 
   var wsInput = $("wsUrl");
+  var mqttUsername = $("mqttUsername");
+  var mqttPassword = $("mqttPassword");
   var camInput = $("camId");
   var stunUrlsInput = $("stunUrls");
   var turnUrlsInput = $("turnUrls");
@@ -78,6 +80,18 @@
 
   wsInput.value = L.urlParam("ws") || L.defaultWsUrl();
   camInput.value = L.urlParam("cam") || "phone";
+  var authKey = "mqttlab.auth.v1";
+  var savedAuth = L.loadIcePrefs(authKey) || {};
+  var urlUser = L.urlParam("u");
+  var urlPassword = L.urlParam("P");
+  mqttUsername.value = urlUser !== null ? urlUser : (savedAuth.username || "");
+  mqttPassword.value = urlPassword !== null ? urlPassword : (savedAuth.password || "");
+  function saveAuth() {
+    L.saveIcePrefs(authKey, { username: mqttUsername.value, password: mqttPassword.value });
+  }
+  [mqttUsername, mqttPassword].forEach(function (el) { el.addEventListener("input", saveAuth); });
+  saveAuth();
+
   if (L.urlParam("mic") === "0") micToggle.checked = false;
 
   // ICE 服务器配置（本页自己的 STUN/TURN）与「使用观看端下发的 ICE 服务器」开关，保存到 localStorage。
@@ -194,6 +208,8 @@
     cam.pendingLocalCandidates = [];
 
     wsInput.disabled = true;
+    mqttUsername.disabled = true;
+    mqttPassword.disabled = true;
     camInput.disabled = true;
     micToggle.disabled = true;
     stunUrlsInput.disabled = true;
@@ -261,7 +277,7 @@
     var clientId = "fakecam-" + camId + "-" + L.randomHex(4);
     var client;
     try {
-      client = window.mqtt.connect(wsUrl, L.mqttOptions(clientId));
+      client = window.mqtt.connect(wsUrl, L.mqttOptions(clientId, { username: mqttUsername.value, password: mqttPassword.value }));
     } catch (err) {
       failStartLive(session, "创建 MQTT 客户端失败：" + errText(err));
       return;
@@ -301,6 +317,12 @@
 
     client.on("error", function (err) {
       if (cam.session !== session) return;
+      var authError = L.mqttAuthError(err);
+      if (authError) {
+        failStartLive(session, authError);
+        L.setStatus(mqttStatusEl, authError, "bad");
+        return;
+      }
       logger.err("MQTT 错误：" + errText(err));
       L.setStatus(mqttStatusEl, "错误", "bad");
       if (!cam.active && cam.starting) {
@@ -712,6 +734,8 @@
 
     liveToggle.checked = false;
     wsInput.disabled = false;
+    mqttUsername.disabled = false;
+    mqttPassword.disabled = false;
     camInput.disabled = false;
     micToggle.disabled = false;
     stunUrlsInput.disabled = false;
