@@ -262,6 +262,8 @@ WebRTC 的 ICE 会收集多种 candidate：
 
 ## 5. 远程 P2P：NAT 穿透
 
+观看端若只下发 STUN，而 App 开启了「使用观看端下发的 ICE 服务器」，本次会话会使用下发列表，丢掉 App 自己配置的 TURN。远程实验时关闭该开关，或在观看端也配置 TURN。
+
 前四章是同一 Wi-Fi 的局域网实验（默认 `iceServers: []`，只靠 host candidate 直连）。
 当手机切 4G、电脑在另一个网络时，就需要面对 **NAT**：本章解释 NAT、STUN、TURN、ICE 的关系，
 以及怎么用网页观看端 / fakecam 的「ICE 配置 + 诊断面板」和 `webrtcprobe` 亲眼看到候选对、RTT 与「直连还是中继」。

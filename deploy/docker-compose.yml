@@ -1,7 +1,8 @@
 # mqtt-lab 远程实验部署：mqttd（MQTT TCP :1883 + MQTT over WebSocket :8086） + coturn（STUN/TURN :3478 + 中继端口段）
 #
-# 本地 Mac 验证（避开现场 owner 占用的 1883/8086）：
-#   MQTT_TCP_PORT=18831 MQTT_WS_PORT=8087 docker compose -f deploy/docker-compose.yml up -d --build
+# 本地 Mac Docker Desktop 的 host 网络与 Linux 不同，TURN 连通性需在 Linux 上验证；
+# 如仅验证 mqttd，避开现场 owner 占用的 1883/8086：
+#   MQTT_TCP_PORT=18831 MQTT_WS_PORT=8087 docker compose -f deploy/docker-compose.yml up -d --build mqttd
 #   docker compose -f deploy/docker-compose.yml logs -f coturn mqttd
 #   docker compose -f deploy/docker-compose.yml down
 #
@@ -30,19 +31,15 @@ services:
 
   coturn:
     image: coturn/coturn:4.6.3
+    # 此 ECS 部署使用 Linux host 网络，使 coturn 看到宿主机私网地址，
+    # 避免 Docker 桥接内网地址与 external-ip=公网IP/私网IP 不对应。
+    # 其他网络拓扑也可使用正确配置的端口映射；host 网络直接占用宿主机端口。
+    network_mode: host
     restart: unless-stopped
-    command: ["-c", "/etc/coturn/turnserver.conf", "--log-file=stdout"]
+    # 以 coturn 用户先读取配置快照，失败立即退出，禁止无配置裸跑。
+    entrypoint: ["/bin/sh", "/etc/coturn/coturn-entrypoint.sh"]
     volumes:
-      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ${TURN_CONFIG_FILE:-./turnserver.conf}:/etc/coturn/turnserver.conf:ro
+      - ./coturn-entrypoint.sh:/etc/coturn/coturn-entrypoint.sh:ro
       # TLS / turns 时挂载证书目录，并在 turnserver.conf 解开 cert/pkey：
       # - ./certs:/etc/coturn/certs:ro
-    ports:
-      - "${TURN_PORT:-3478}:3478/udp"
-      - "${TURN_PORT:-3478}:3478/tcp"
-      # 中继端口段要与 turnserver.conf 的 min-port/max-port 保持一致（默认 49160-49200）
-      - "49160-49200:49160-49200/udp"
-      # TLS / turns（可选；启用后在 turnserver.conf 配置证书）：
-      # - "5349:5349/udp"
-      # - "5349:5349/tcp"
-      # - "443:443/udp"
-      # - "443:443/tcp"

@@ -54,3 +54,15 @@ jobs:
 
       - name: Run mosquitto interop matrix
         run: ./interop/run.sh
+
+  coturn:
+    name: coturn fail-closed and authentication
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test isolated coturn
+        run: ./deploy/test-coturn.sh
