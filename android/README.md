@@ -390,7 +390,13 @@ android/
 
 局域网验证：手机和电脑连接同一网络，App 连接 `192.168.2.16:1883`，开启 P2P 直播，在观看端连接该 broker 并选择 `phone-p2p`。4G 验证：手机关闭 Wi-Fi 并连接 `broker.emqx.io:1883`，电脑观看端使用 `wss://broker.emqx.io:8084/mqtt`，双方配置 STUN，观察视频及候选对；结束后恢复 Wi-Fi 和本地 broker。公共 broker 上信令公开，仅供实验，勿传敏感信息。STUN 不能保证所有 NAT 可直连，必要时配置可用 TURN。
 
-Mac 上运行 `go run ./cmd/stuncheck` 可检查 STUN Binding；本次网络测试两个默认服务器及 Google 备选均有响应。真机局域网和 4G 测试因设备 USB 断开尚未完成，不能据此宣称视频或打洞成功。
+Mac 上运行 `go run ./cmd/stuncheck` 可检查 STUN Binding；本次网络测试两个默认服务器及 Google 备选均有响应。
+
+2026-12-23 局域网实测：手机 Wi-Fi 和 Mac 使用本地 broker，`go run ./cmd/webrtcprobe -h 127.0.0.1:1883 -cam phone-p2p -dur 60s` 收到 1,226 个 VP8 帧，选中 `host 192.168.2.15:39628 ↔ host 192.168.2.16:57919`，手机显示「局域网直连」、RTT 约 7 ms（[截图](docs/screenshots/p2p-lan.png)）。
+
+2026-12-24 移动网络实测：手机关闭 Wi-Fi 使用蜂窝网络，Mac 使用带 `-stun` 选项的 P2P 版本探针执行 `webrtcprobe -h broker.emqx.io:1883 -cam phone-p2p -stun stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478 -dur 15s`。MQTT 信令及 answer 成功，但 ICE checking 后失败，未选中候选对，未收到 RTP。Mac 观察到 srflx `120.229.31.75:6127`、`120.229.31.75:6126`；手机观察到 host `10.86.43.40:40184`、蜂窝 IPv6 host，以及 srflx `223.104.79.23:50099`、`223.104.79.11:33101`（[失败状态](docs/screenshots/p2p-4g-ice-failed.png)、[候选列表](docs/screenshots/p2p-4g-candidates.png)）。不同映射与端口相关映射或运营商 CGNAT 相符，可能造成打洞失败，但单次测试不足以单独证明 NAT 类型或排除其他网络限制。Mac 当时没有可用的全局 IPv6；FlClash 的 TUN 接口仍出现在候选中。本次使用探针记录；当前代理环境下浏览器未能完成公共 broker 的 WSS 连接，因此未验证浏览器画面。
+
+下一步可按仓库 `docs/turn.md` 部署 coturn 到公网 IDC，在 P2P Tab 填 TURN URL 和凭据后重试，若选中 relay 候选应显示「TURN 中继」；或让 Mac 获得可达的全局 IPv6 后重试 IPv6 host 直连。两种方案均尚未实测。
 
 ## 已知限制
 
