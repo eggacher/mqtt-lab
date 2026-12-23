@@ -8,9 +8,12 @@ flowchart LR
     MOSQ["mosquitto_pub / mosquitto_sub<br/>(docker 或 brew)"]
     APP["Android App<br/>(HiveMQ Client)"]
     SNIFF["cmd/mqttsniff<br/>TCP 代理 + 用 broker/mqtt 逐包打印"]
+    BROWSER["浏览器观看端 / 假摄像头<br/>mqtt.js (WebSocket) + WebRTC<br/>web/index.html · fakecam.html"]
+    WEBLAB["cmd/weblab :8090<br/>静态文件服务器（标准库）"]
 
     subgraph mqttd["mqttd 进程"]
         LISTENER["mochi listeners/tcp.go<br/>Accept → EstablishConnection"]
+        WSLISTENER["mochi listeners/websocket.go<br/>WS Upgrade → wsConn → EstablishConnection"]
         SERVER["mochi 协议核心<br/>server.go / clients.go / topics.go /<br/>inflight.go / packets/"]
         EV["internal/hooks/eventlog<br/>全部 Hook 回调 → 事件日志"]
         AUTH["internal/hooks/auth<br/>匿名开关 + user:pass 认证"]
@@ -23,6 +26,9 @@ flowchart LR
     SNIFF -->|"原样转发字节流"| LISTENER
     MOSQ -->|"TCP :1883"| LISTENER
     LISTENER --> SERVER
+    BROWSER -->|"HTTP 取页面"| WEBLAB
+    BROWSER -->|"MQTT over WebSocket :8084（任意路径可升级）"| WSLISTENER
+    WSLISTENER --> SERVER
     EV -. "注册为 mochi Hook（先注册，只记录）" .-> SERVER
     AUTH -. "注册为 mochi Hook（后注册，决定放行）" .-> SERVER
     SNIFF -. "ReadPacket / Describe 解码打印" .-> CODEC
@@ -34,13 +40,15 @@ flowchart LR
 | 层 | 位置 | 谁写的 | 职责 |
 |---|---|---|---|
 | 协议核心（broker） | `github.com/mochi-mqtt/server/v2`（依赖，不 vendored） | mochi 社区（MIT） | 连接/会话/QoS/订阅树/保留/遗嘱/keepalive |
-| 装配层 | `internal/brokerapp/` | 我们 | 把 mochi Server、hooks、TCP listener 装成 `mqttd` |
+| 装配层 | `internal/brokerapp/` | 我们 | 把 mochi Server、hooks、TCP listener 与 WebSocket listener（`-ws-addr`，默认 `:8084`，空字符串关闭）装成 `mqttd` |
 | 学习层 1：事件日志 | `internal/hooks/eventlog/` | 我们 | 实现 mochi 全部 Hook 回调，逐条按字段打印协议事件 |
 | 学习层 2：认证 | `internal/hooks/auth/` | 我们 | `-allow-anonymous` / `-auth-file` 规则 |
 | 学习层 3：抓包代理 | `cmd/mqttsniff/` | 我们 | TCP 代理，用 `broker/mqtt` 解码并逐包打印 |
 | 手写编解码 | `broker/mqtt/` | 我们 | 14 种报文编解码、字段校验、`Describe`；交叉验证测试、抓包工具、`mqttc` 本地校验都复用它 |
 | 命令行客户端 | `cmd/mqttc/` | 我们（基于 Paho） | `pub` / `sub` |
-| 互通测试 | `interop/` | 我们 | Paho 自动化测试 + mosquitto 矩阵（容器） |
+| 网页观看端 | `web/`（`index.html`、`app.js`、`signaling.js`、`fakecam.html`、`fakecam.js`、`vendor/mqtt.min.js`） | 我们 | 浏览器用 mqtt.js（vendor v5.18.1）经 WebSocket 收发信令，用 WebRTC 播放摄像头画面；fakecam 扮演摄像头端自测 |
+| 静态服务器 | `cmd/weblab/` | 我们 | 标准库 `http.FileServer` 托管 `web/`（默认 `:8090`），启动时打印局域网访问地址与默认 WS 地址 |
+| 互通测试 | `interop/` | 我们 | Paho 自动化测试 + mosquitto 矩阵（容器）；`internal/brokerapp/ws_test.go` 覆盖 Paho over `ws://` |
 
 > **为什么 broker 核心不再自写**：项目决定把协议状态机交给生产级框架 mochi-mqtt，
 > 我们保留学习价值最高的部分：自己写一套编解码（并用 mochi 的 packets 做交叉验证）、
@@ -54,8 +62,8 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    subgraph listenerG["listener goroutine（每个 TCP listener 一个）"]
-        ACC["net.Listener.Accept() 循环"]
+    subgraph listenerG["listener goroutine（每个 listener 一个：TCP / WebSocket）"]
+        ACC["net.Listener.Accept() 循环<br/>或 http.Server 的 WS Upgrade → wsConn(net.Conn)"]
     end
 
     subgraph perConn["每个客户端连接：一个读 goroutine"]
@@ -87,11 +95,18 @@ flowchart TB
 
 - **读是每连接一个 goroutine**：`listeners/tcp.go` Accept 后调用
   `Server.EstablishConnection` → `attachClient` → `cl.Read(s.receivePacket)`。
+- **WebSocket listener**：`listeners/websocket.go` 单独起 `http.Server`，`Init` 用
+  `mux.HandleFunc("/", l.handler)` 兜底注册所有路径（所以 `ws://host:8084` 与 `/mqtt` 都能升级）；
+  upgrader 协商 `mqtt` 子协议、只接受二进制帧，升级后把 gorilla `*websocket.Conn` 包成 `wsConn`（实现
+  `net.Conn`）交给同一个 `EstablishConnection`。之后的 `attachClient` / 读 goroutine / 写循环 / hooks
+  与 TCP 客户端完全一致。
   所有 hook 回调（除 OnPacketSent/OnPacketEncode 在写入路径上）都在读 goroutine 里**同步**执行，
   所以 eventlog 的一行日志与协议处理顺序一致。
 - **写路径**：QoS>0 的出站消息先写入 `cl.State.Inflight`，再由 `publishToClient` 放进
   `cl.State.outbound` channel（带缓冲，满时按 `OnPublishDropped` 处理，对应 [MQTT-3.1.2-24] 的思路）；
   `writeLoop` 是每个连接唯一的写者，避免并发写 socket。
+- **WebSocket 客户端同样走 hooks**：`auth` 的匿名/账号密码规则与 `eventlog` 的 CONNECT/SUBSCRIBE/PUBLISH
+  对 WS 客户端全部生效；WS 断开时 eventlog 的 `DISCONNECT` 常见 `error="websocket: close 1005 ..."`。
 - **共享状态**：`Server.Clients`、`Server.Topics`、`Client.State.*` 各有自己的锁；
   mochi 的 `Hooks` 用 `atomic.Value` 存 hook 列表。
 - **优雅关闭**：`Server.Close()` 关闭 done channel、关闭 listener 并断开所有客户端
@@ -177,6 +192,11 @@ flowchart TB
 | 9 | `hooks.go` + `server.go` 里的 `s.hooks.OnXxx(...)` 调用点 | Hook 接口定义、HookBase、每个回调在什么时机被调用；对照我们 `eventlog.Provides` 清单 | 各章事件时机 | `internal/hooks/eventlog/eventlog.go`（每个方法都有注释） |
 | 10 | `server.go`：`eventLoop`、`publishSysTopics`、`Close` | $SYS 统计刷新、过期清理、优雅关闭顺序 | 3.1.2-23 会话清理、4.7.2 `$SYS` | `docs/session.md` 第 7 节 |
 
+补充：**WebSocket 客户端**额外读 `listeners/websocket.go`——`NewWebsocket` 的 upgrader（`Subprotocols: ["mqtt"]`、
+`CheckOrigin` 放行）、`Init` 的 `mux.HandleFunc("/", l.handler)`（路径任意）、`wsConn.Read/Write`（只收发
+`BinaryMessage`，把 WS 帧适配成 `net.Conn` 字节流）。网页端 `web/app.js` / `web/fakecam.js` 与
+`internal/brokerapp/ws_test.go` 分别从浏览器和 Go 测试侧验证这条路径。
+
 **建议的阅读方法**：开一个终端跑 `mqttd -debug -trace`，另一个终端跑 `mqttc pub/sub`，
 对照 eventlog 的每一行去上表对应文件里找触发它的代码。eventlog 事件名就是天然的书签。
 
@@ -186,13 +206,39 @@ flowchart TB
 
 ```
 main()
- ├─ flag 解析: -addr -debug -trace -allow-anonymous -auth-file
+ ├─ flag 解析: -addr -ws-addr -debug -trace -allow-anonymous -auth-file
  ├─ brokerapp.New(cfg)
  │    ├─ mochi.New(&Options{Logger, SysTopicResendInterval:10, Capabilities.MinimumProtocolVersion:4})
  │    ├─ if Debug: srv.AddHook(eventlog.New(...))   // 先注册，只记录
  │    ├─ srv.AddHook(auth.Hook{}, &auth.Options{...}) // 后注册，真正放行/拒绝
- │    └─ srv.AddListener(listeners.NewTCP(Config{ID:"tcp", Address: addr}))
- ├─ app.Serve()  → mochi 启动 listener goroutine、eventLoop、$SYS、hooks.OnStarted()
+ │    ├─ srv.AddListener(listeners.NewTCP(Config{ID:"tcp", Address: addr}))
+ │    └─ if cfg.WSAddr != "": srv.AddListener(listeners.NewWebsocket(Config{ID:"ws", Address: cfg.WSAddr}))
+ ├─ app.Serve()  → mochi 启动所有 listener goroutine（TCP + WS）、eventLoop、$SYS、hooks.OnStarted()
  └─ 等待 SIGTERM / SIGINT
-      └─ app.Close() → Server.Close(): 停止 listener、断开所有客户端（不发遗嘱）、hooks.OnStopped()
+      └─ app.Close() → Server.Close(): 停止 TCP/WS listener、断开所有客户端（不发遗嘱）、hooks.OnStopped()
 ```
+
+---
+
+## 6. 网页端的装配：weblab + mqtt.js + WebRTC
+
+网页观看链路分成三层，彼此解耦：
+
+| 层 | 进程/文件 | 职责 |
+|---|---|---|
+| 页面托管 | `cmd/weblab/`（默认 `:8090`，`-dir ./web`） | 纯标准库 `http.FileServer` 托管 `web/`，加 `Cache-Control: no-store`；启动时探测本机局域网 IP 并打印 `http://<LAN-IP>:8090/` 与默认 WS 地址 `ws://<LAN-IP>:8084`。只发静态文件，不参与 MQTT/WebRTC |
+| 信令 | `web/app.js`、`web/fakecam.js`、`web/signaling.js` + `web/vendor/mqtt.min.js`（mqtt.js v5.18.1，MIT） | 浏览器用 mqtt.js 以 `ws://<页面主机>:8084`（可被 `?ws=` 覆盖）连 broker；订阅/发布 `webrtc/{camId}/cmd|event`（QoS 1、retain=false），协议见 [`docs/webrtc.md`](webrtc.md) |
+| 媒体 | 浏览器原生 `RTCPeerConnection` | 观看端加 `video`/`audio` recvonly transceiver，发 offer、收 answer/candidate、`ontrack` 播放；摄像头端加本地音视频轨、回 answer/candidate；同一 Wi-Fi 下只用 host candidate，不配 STUN/TURN |
+
+```mermaid
+flowchart LR
+    PAGE["web/index.html / fakecam.html"] -->|"HTTP :8090"| WEBLAB["cmd/weblab<br/>http.FileServer"]
+    PAGE -->|"MQTT over WS :8084<br/>offer/answer/candidate/state/bye"| MQTTD["mqttd<br/>listeners.NewWebsocket + TCP"]
+    PAGE <==>|"WebRTC 媒体<br/>host candidate P2P（不经 broker）"| PEER["另一端的 RTCPeerConnection<br/>（fakecam / 手机摄像头端）"]
+```
+
+- 页面不需要构建工具：`vendor/mqtt.min.js` 直接 `<script>` 引入；`signaling.js` 是两端共用的小工具
+  （viewerId 生成、SDP/candidate 日志截断、QoS 1 发布、状态栏更新）。
+- `fakecam.html` 用 `getUserMedia` 采集 Mac 摄像头/麦克风扮演摄像头端，必须从 `http://localhost:8090`
+  打开（浏览器只在安全上下文开放网页摄像头）；观看端不采集本地设备，可从 `http://192.168.2.16:8090` 打开。
+- 详细协议、时序图、ICE 说明、运行步骤、验证记录与排障见 [`docs/webrtc.md`](webrtc.md)。

@@ -4,8 +4,10 @@
 // 常用示例：
 //
 //	mqttd -addr :1883 -debug
+//	mqttd -addr :1883 -ws-addr :8084 -debug
 //	mqttd -addr :1883 -allow-anonymous=false -auth-file users.txt
 //	mqttd -addr :1883 -debug -trace
+//	mqttd -addr :1883 -ws-addr "" -debug   # 关闭 WebSocket 监听
 //
 // 关于 mochi-mqtt：MIT License，Copyright (c) 2023 Mochi-MQTT Organisation /
 // 2019, 2022, 2023 Jonathan Blake (mochi-co)，详见 README.md 的许可证说明。
@@ -18,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,7 +28,8 @@ import (
 )
 
 func main() {
-	addr := flag.String("addr", ":1883", "监听地址")
+	addr := flag.String("addr", ":1883", "TCP 监听地址")
+	wsAddr := flag.String("ws-addr", ":8084", "WebSocket 监听地址（MQTT over WebSocket，供浏览器 mqtt.js 连接；空字符串表示关闭）")
 	debug := flag.Bool("debug", false, "开启学习用事件日志（每个协议事件一行，由 internal/hooks/eventlog 输出）")
 	trace := flag.Bool("trace", false, "在 -debug 基础上打印更长的 payload 十六进制、原始报文等细节")
 	allowAnonymous := flag.Bool("allow-anonymous", true, "是否允许不带用户名的连接")
@@ -40,6 +44,7 @@ func main() {
 
 	app, err := brokerapp.New(brokerapp.Config{
 		Addr:           *addr,
+		WSAddr:         *wsAddr,
 		Debug:          *debug,
 		Trace:          *trace,
 		AllowAnonymous: *allowAnonymous,
@@ -55,6 +60,15 @@ func main() {
 		log.Fatalf("mqttd 启动失败: %v", err)
 	}
 	log.Printf("mqttd 正在监听 %s（协议 MQTT 3.1.1 / mochi-mqtt %s）", app.Addr(), mochiVersion())
+	if app.WSListener != nil {
+		wsHint := *wsAddr
+		if strings.HasPrefix(wsHint, ":") {
+			wsHint = "<主机>" + wsHint
+		}
+		log.Printf("WebSocket 监听 %s（ws://%s/，路径任意，网页端默认用 ws://<主机>:8084）", app.WSAddr(), wsHint)
+	} else {
+		log.Printf("WebSocket 监听已关闭（-ws-addr 为空）")
+	}
 	log.Printf("配置: allow-anonymous=%t auth-file=%q debug=%t trace=%t", *allowAnonymous, *authFile, *debug, *trace)
 	log.Printf("提示: 手机 App 把 broker 地址填成 127.0.0.1:1883 前，先执行 adb reverse tcp:1883 tcp:1883")
 

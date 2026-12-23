@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mqtt-lab · 网页观看端（WebRTC + MQTT 信令）</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="page">
+    <header class="top">
+      <div>
+        <h1>mqtt-lab · 网页观看端</h1>
+        <div class="sub">MQTT 传信令（WebSocket）· WebRTC 传视频（同一 Wi-Fi 局域网 P2P 直连）</div>
+      </div>
+      <nav>
+        <a id="fakecamLink" href="fakecam.html">假摄像头自测 →</a>
+        <span style="color: var(--muted)">文档：docs/webrtc.md</span>
+      </nav>
+    </header>
+
+    <section class="card controls">
+      <div class="field">
+        <label for="wsUrl">MQTT over WebSocket 地址</label>
+        <input id="wsUrl" type="text" autocomplete="off" spellcheck="false" placeholder="ws://192.168.2.16:8084">
+      </div>
+      <div class="field">
+        <label for="camId">camId（摄像头标识）</label>
+        <input id="camId" type="text" autocomplete="off" spellcheck="false" value="phone" placeholder="phone">
+      </div>
+      <div class="field">
+        <label for="stunUrl">可选 STUN（局域网留空）</label>
+        <input id="stunUrl" type="text" autocomplete="off" spellcheck="false" placeholder="留空：只用 host candidate">
+      </div>
+      <div class="buttons">
+        <button id="startBtn" class="primary" type="button">开始观看</button>
+        <button id="hangupBtn" class="danger" type="button" disabled>挂断</button>
+      </div>
+    </section>
+
+    <div id="banner" class="banner"></div>
+
+    <section class="card statusbar">
+      <span class="status-item" id="mqttStatus"><span class="dot"></span>MQTT: <strong>未连接</strong></span>
+      <span class="status-item" id="pcStatus"><span class="dot"></span>PC: <strong>未开始</strong></span>
+      <span class="status-item" id="camState"><span class="dot"></span>摄像头: <strong>—</strong></span>
+      <span class="status-item" id="viewerIdItem">viewerId: <strong id="viewerId">—</strong></span>
+    </section>
+
+    <div class="layout">
+      <section class="card video-card">
+        <div class="video-wrap">
+          <video id="remoteVideo" autoplay playsinline controls></video>
+          <div id="videoPlaceholder" class="video-placeholder">
+            <div style="font-size: 28px">📷</div>
+            <div>尚未开始观看</div>
+            <div>先在另一个标签页打开 <a href="fakecam.html">fakecam.html</a>&nbsp;或启动手机端直播，再点「开始观看」</div>
+          </div>
+        </div>
+        <div class="video-meta">
+          <span>视频来源：<strong id="videoSource">—</strong></span>
+          <span id="videoHint">同 Wi-Fi 下走 host candidate，不需要 STUN/TURN</span>
+        </div>
+      </section>
+
+      <div class="stack">
+        <section class="card">
+          <h2 class="panel-title">getStats 实时统计 <span class="hint">每 2 秒刷新</span></h2>
+          <div class="stat-grid">
+            <div class="stat"><div class="k">framesReceived</div><div class="v" id="statFramesReceived">—</div></div>
+            <div class="stat"><div class="k">framesDecoded</div><div class="v" id="statFramesDecoded">—</div></div>
+            <div class="stat"><div class="k">帧率（fps）</div><div class="v" id="statFps">—</div></div>
+            <div class="stat"><div class="k">分辨率</div><div class="v" id="statResolution">—</div></div>
+            <div class="stat"><div class="k">packetsLost</div><div class="v" id="statPacketsLost">—</div></div>
+            <div class="stat"><div class="k">bytesReceived</div><div class="v" id="statBytes">—</div></div>
+          </div>
+        </section>
+
+        <section class="card log-card">
+          <h2 class="panel-title">
+            <span>信令日志（SDP 已截断）</span>
+            <span class="log-toolbar"><button id="clearLogBtn" type="button">清空</button></span>
+          </h2>
+          <div id="log" class="log" aria-live="polite"></div>
+        </section>
+      </div>
+    </div>
+
+    <footer class="note">
+      观看端流程：连 WS → 订阅 webrtc/{camId}/event (QoS 1) → 加 recvonly 音视频 transceiver → 发 offer → 收 answer/candidate → ontrack 播放
+    </footer>
+  </div>
+
+  <script src="vendor/mqtt.min.js"></script>
+  <script src="signaling.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
