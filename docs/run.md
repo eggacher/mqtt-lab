@@ -30,7 +30,7 @@ flags：
 | flag | 默认值 | 说明 |
 |---|---|---|
 | `-addr` | `:1883` | TCP 监听地址。只给本机用可写 `127.0.0.1:1883`；给 docker 容器或手机（同一 Wi-Fi）连需要监听所有网卡，用 `:1883` |
-| `-ws-addr` | `:8084` | WebSocket（MQTT over WebSocket）监听地址，给浏览器 mqtt.js 用；空字符串 `-ws-addr ""` 关闭。mochi 用 `http.ServeMux` 注册 `"/"`，所以 `ws://主机:8084` 与 `ws://主机:8084/mqtt` 等任意路径都能升级 |
+| `-ws-addr` | `:8086` | WebSocket（MQTT over WebSocket）监听地址，给浏览器 mqtt.js 用；空字符串 `-ws-addr ""` 关闭。mochi 用 `http.ServeMux` 注册 `"/"`，所以 `ws://主机:8086` 与 `ws://主机:8086/mqtt` 等任意路径都能升级 |
 | `-debug` | `false` | 开启 `internal/hooks/eventlog`：每个协议事件打印一行（CONNECT/SUBSCRIBE/PUBLISH/QOS_PUBLISH/DISCONNECT/WILL…） |
 | `-trace` | `false` | 在 `-debug` 基础上打印更长的 payload 十六进制、`PACKET_ENCODE` 事件，并把 mochi 自身日志调到 Debug |
 | `-allow-anonymous` | `true` | 是否允许不带用户名的连接 |
@@ -39,8 +39,8 @@ flags：
 示例：
 
 ```bash
-# 学习模式：看事件日志（同时监听 TCP :1883 与 WebSocket :8084）
-./bin/mqttd -addr :1883 -ws-addr :8084 -debug -trace
+# 学习模式：看事件日志（同时监听 TCP :1883 与 WebSocket :8086）
+./bin/mqttd -addr :1883 -ws-addr :8086 -debug -trace
 
 # 只开 TCP，不要 WebSocket
 ./bin/mqttd -addr :1883 -ws-addr "" -debug
@@ -287,8 +287,8 @@ nc -z 127.0.0.1 1883 && echo broker-ok
 ### 三个终端
 
 ```bash
-# 终端 1：broker（TCP :1883 + WebSocket :8084）
-./bin/mqttd -addr :1883 -ws-addr :8084 -debug
+# 终端 1：broker（TCP :1883 + WebSocket :8086）
+./bin/mqttd -addr :1883 -ws-addr :8086 -debug
 
 # 终端 2：静态文件服务器（把 web/ 发到 :8090，启动时打印局域网 IP 与默认 WS 地址）
 ./bin/weblab -addr :8090 -dir ./web
@@ -299,7 +299,7 @@ nc -z 127.0.0.1 1883 && echo broker-ok
 ```bash
 # 假摄像头：必须用 localhost/127.0.0.1 打开（浏览器只在安全上下文开放网页摄像头）
 open "http://localhost:8090/fakecam.html"
-# 观看端：从 Mac 的 :8090 打开，默认 WS 自动是 ws://192.168.2.16:8084
+# 观看端：从 Mac 的 :8090 打开，默认 WS 自动是 ws://192.168.2.16:8086
 open "http://192.168.2.16:8090/index.html?cam=phone"
 # 或者打开即开始观看（auto=1）
 open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
@@ -307,8 +307,8 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 
 - 先在假摄像头页打开「开始直播」开关（可勾选麦克风），再在观看端点「开始观看」；页面应显示 Mac 画面、`PC: 已连接`，每 2 秒刷新 `framesReceived/framesDecoded/帧率/分辨率/packetsLost`。
 - 打开 `http://192.168.2.16:8090/index.html?...` 时 Go `http.FileServer` 会 301 到 `/?...`（查询参数保留），直接开 `/?ws=...` 也一样。
-- URL 参数：`?ws=ws://主机:8084`（默认从页面所在主机推导）、`?cam=phone`（camId，`[a-z0-9-]{1,32}`）、`?auto=1`（打开即开始观看）、`?stun=...`（可选，局域网留空）。`fakecam.html` 支持同样的 `ws/cam/auto` 和 `mic=0`。
-- 端口被占用时（例如本机 8084 被 Expo 占用）换端口并在页面里改 WS 地址或加 `?ws=ws://主机:18084`：`./bin/mqttd -addr :1883 -ws-addr :18084 -debug`。
+- URL 参数：`?ws=ws://主机:8086`（默认从页面所在主机推导）、`?cam=phone`（camId，`[a-z0-9-]{1,32}`）、`?auto=1`（打开即开始观看）、`?stun=...`（可选，局域网留空）。`fakecam.html` 支持同样的 `ws/cam/auto` 和 `mic=0`。
+- 端口被占用时（例如 Expo 等开发服务器）换端口并在页面里改 WS 地址或加 `?ws=ws://主机:18084`：`./bin/mqttd -addr :1883 -ws-addr :18084 -debug`；默认 `:8086` 绑不上时启动会打印中文错误，提示换端口或 `-ws-addr ""` 关闭。
 
 **用手机直播**：手机和 Mac 连同一个 Wi-Fi，App 里 broker 填 `192.168.2.16:1883`（`adb reverse tcp:1883 tcp:1883` 只解决信令 TCP，**媒体流必须走同一 Wi-Fi**）；手机打开直播开关后，电脑浏览器打开 `http://192.168.2.16:8090/index.html?cam=phone`。
 
@@ -318,11 +318,11 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 
 | 现象 | 处理 |
 |---|---|
-| 连不上 broker（MQTT 错误） | 确认 `mqttd` 有 `-ws-addr` 且没被占用；`lsof -nP -iTCP:8084 -sTCP:LISTEN`；页面是 `https://` 时不能连 `ws://`（混合内容被拦）；本实验页面走 `http://` |
+| 连不上 broker（MQTT 错误） | 确认 `mqttd` 有 `-ws-addr` 且没被占用；`lsof -nP -iTCP:8086 -sTCP:LISTEN`；页面是 `https://` 时不能连 `ws://`（混合内容被拦）；本实验页面走 `http://` |
 | `fakecam` 提示不是安全上下文 / 没有摄像头 | 用 `http://localhost:8090/fakecam.html` 打开；地址栏允许摄像头和麦克风；关闭占用摄像头的 App |
 | 有信令但黑屏、`getStats` 无帧 | 两端不在同一 Wi-Fi/网段，或路由器开了 AP 隔离；macOS 防火墙拦截 UDP；误用 `adb reverse` 当媒体通道；点视频播放按钮（自动播放策略） |
 | 没声音 | 假摄像头停止直播后重新打开并勾选麦克风；观看端点视频控件取消静音（`auto=1` 时浏览器可能自动静音兜底） |
-| 端口 8084 被别的程序占用 | 换 `-ws-addr :18084`，页面 WS 地址同步改（或 `?ws=ws://主机:18084`） |
+| 端口 8086 被别的程序占用 | 换 `-ws-addr :18084`，页面 WS 地址同步改（或 `?ws=ws://主机:18084`） |
 
 ## 9. 常见问题
 

@@ -182,3 +182,36 @@ func TestWebsocketPahoPubSub(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestWebsocketAddrInUseReturnsClearError 验证 WS 端口被占用时 New 返回清楚的中文错误，
+// 而不是等到 Serve 后只在 mochi 的 slog 里打一行 Error。
+func TestWebsocketAddrInUseReturnsClearError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("占位 listener: %v", err)
+	}
+	defer ln.Close()
+	wsAddr := ln.Addr().String()
+
+	app, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		WSAddr:         wsAddr,
+		AllowAnonymous: true,
+	})
+	if err == nil {
+		if app != nil && app.WSListener != nil {
+			t.Fatal("WS 端口被占用时 New 不应成功")
+		}
+		t.Fatal("WS 端口被占用时 New 应返回错误，实际为 nil")
+	}
+	if app != nil {
+		t.Fatalf("New 失败时 app 应为 nil，实际为 %+v", app)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "WebSocket 端口 "+wsAddr+" 无法绑定（可能被占用）") {
+		t.Fatalf("错误信息未包含中文绑定失败说明: %q", msg)
+	}
+	if !strings.Contains(msg, `请用 -ws-addr 换端口，或 -ws-addr "" 关闭 WebSocket`) {
+		t.Fatalf("错误信息未包含处理建议: %q", msg)
+	}
+}

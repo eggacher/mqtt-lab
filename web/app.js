@@ -62,7 +62,7 @@
     fakecamLink.title = "假摄像头必须用 localhost 打开（安全上下文才允许网页摄像头）";
   }
 
-  logger.sys("网页观看端已加载。默认 WS = " + L.defaultWsUrl() + "（页面所在主机 + 8084 端口）");
+  logger.sys("网页观看端已加载。默认 WS = " + L.defaultWsUrl() + "（页面所在主机 + " + L.DEFAULT_WS_PORT + " 端口）");
   logger.sys("MQTT 协议版本固定 3.1.1（protocolVersion=4）；信令 QoS 1、retain=false");
 
   startBtn.addEventListener("click", function () { startViewing(); });

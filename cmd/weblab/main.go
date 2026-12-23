@@ -6,7 +6,7 @@
 //	go run ./cmd/weblab -addr :8090 -dir ./web
 //	# 或者 ./bin/weblab -addr :8090 -dir ./web
 //
-// 它本身不跑 MQTT / WebRTC：浏览器连的 broker 由 mqttd 的 -ws-addr（默认 :8084）提供，
+// 它本身不跑 MQTT / WebRTC：浏览器连的 broker 由 mqttd 的 -ws-addr（默认 :8086）提供，
 // 视频流是浏览器与摄像头端之间 P2P 直连（同一 Wi-Fi 下不需要 STUN/TURN）。
 package main
 
@@ -28,7 +28,7 @@ import (
 func main() {
 	addr := flag.String("addr", ":8090", "HTTP 监听地址（例如 :8090 或 127.0.0.1:8090）")
 	dir := flag.String("dir", "./web", "静态文件目录（默认 ./web）")
-	wsAddr := flag.String("ws-addr", ":8084", "只用于启动时打印默认 WS 地址，需与 mqttd 的 -ws-addr 保持一致")
+	wsAddr := flag.String("ws-addr", ":8086", "只用于启动时打印默认 WS 地址，需与 mqttd 的 -ws-addr 保持一致")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "weblab 不接受位置参数: %v\n", flag.Args())

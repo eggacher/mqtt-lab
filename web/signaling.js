@@ -10,9 +10,9 @@
 
   // camId 合同：`[a-z0-9-]{1,32}`，默认 phone。
   var CAM_ID_RE = /^[a-z0-9-]{1,32}$/;
-  var DEFAULT_WS_PORT = 8084;
+  var DEFAULT_WS_PORT = 8086;
 
-  // 网页端默认 WS 地址 = ws://<页面所在主机>:8084。
+  // 网页端默认 WS 地址 = ws://<页面所在主机>:8086。
   // 从 Mac 的 :8090 打开（例如 http://192.168.2.16:8090/）时自动变成 192.168.2.16。
   function defaultWsUrl() {
     var host = (typeof location !== "undefined" && location.hostname) ? location.hostname : "localhost";

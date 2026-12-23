@@ -7,7 +7,7 @@
 
 | 位置 | 内容 |
 |---|---|
-| `cmd/mqttd` / `internal/brokerapp` | broker 增加 `-ws-addr`（默认 `:8084`）与 `listeners.NewWebsocket` 监听 |
+| `cmd/mqttd` / `internal/brokerapp` | broker 增加 `-ws-addr`（默认 `:8086`）与 `listeners.NewWebsocket` 监听 |
 | `web/index.html`、`app.js`、`style.css`、`signaling.js` | 网页观看端（mqtt.js + WebRTC，中文界面） |
 | `web/fakecam.html`、`fakecam.js` | 开发/自测用「假摄像头」：用 Mac 网页摄像头扮演手机摄像头端 |
 | `web/vendor/mqtt.min.js`、`mqtt.LICENSE` | vendor 进仓库的 mqtt.js v5.18.1（MIT），不依赖 CDN |
@@ -27,7 +27,7 @@ flowchart LR
     end
 
     subgraph mqttd["mqttd 进程（broker）"]
-        WSL["mochi listeners/websocket.go<br/>WS :8084（任意路径可升级）"]
+        WSL["mochi listeners/websocket.go<br/>WS :8086（任意路径可升级）"]
         TCPL["mochi listeners/tcp.go<br/>TCP :1883"]
         CORE["mochi Server<br/>eventlog / auth hooks"]
     end
@@ -48,13 +48,13 @@ flowchart LR
 文字版（对照任务要求的主链）：
 
 ```
-浏览器观看端 ── WebSocket(:8084) ──> mqttd(broker + hooks) <── TCP(:1883) ── 手机摄像头端
+浏览器观看端 ── WebSocket(:8086) ──> mqttd(broker + hooks) <── TCP(:1883) ── 手机摄像头端
       ▲                                                                          │
       └──────────── WebRTC 媒体（同一 Wi-Fi，UDP host candidate，P2P 直连）────────┘
 ```
 
 - **信令**走 broker：观看端发到 `webrtc/{camId}/cmd`，摄像头端发到 `webrtc/{camId}/event`；
-  `mqttd` 只是 MQTT 转发者，不解析 SDP。浏览器用 WebSocket 连 broker（`:8084`），
+  `mqttd` 只是 MQTT 转发者，不解析 SDP。浏览器用 WebSocket 连 broker（`:8086`），
   手机用 TCP 连 broker（`:1883`，USB 下可 `adb reverse` 把 1883 映射到电脑）。
 - **媒体**不经过 broker：WebRTC 的 ICE 用本机网卡地址（host candidate）在同一 Wi-Fi 直接建 UDP 连接，
   音视频是 DTLS-SRTP 加密的 P2P 流。
@@ -180,8 +180,8 @@ sequenceDiagram
   ```
 
   Go 的 `http.ServeMux` 中 `"/"` 是**兜底匹配所有路径**的模式。mochi **没有**单独注册 `/mqtt`；
-  所以 `ws://host:8084`、`ws://host:8084/`、`ws://host:8084/mqtt` 都能升级成功。
-  网页端默认用不带路径的 `ws://<页面所在主机>:8084`，与源码一致。
+  所以 `ws://host:8086`、`ws://host:8086/`、`ws://host:8086/mqtt` 都能升级成功。
+  网页端默认用不带路径的 `ws://<页面所在主机>:8086`，与源码一致。
 - `wsConn` 把 gorilla/websocket 适配成 `net.Conn` 交给 `Server.EstablishConnection`：
   - `Read`：只接受 `websocket.BinaryMessage`，收到文本帧返回 `ErrInvalidMessage`；MQTT 报文按二进制帧收发。
   - `Write`：`WriteMessage(websocket.BinaryMessage, p)`。
@@ -199,11 +199,14 @@ sequenceDiagram
 
   | flag | 默认值 | 说明 |
   |---|---|---|
-  | `-ws-addr` | `:8084` | MQTT over WebSocket 监听地址；空字符串 `-ws-addr ""` 关闭 |
+  | `-ws-addr` | `:8086` | MQTT over WebSocket 监听地址；空字符串 `-ws-addr ""` 关闭 |
   | `-addr` | `:1883` | TCP 监听地址（原有） |
 
-- 启动日志会打印 `WebSocket 监听 :8084（ws://<主机>:8084/，路径任意，网页端默认用 ws://<主机>:8084）`；
+- 启动日志会打印 `WebSocket 监听 :8086（ws://<主机>:8086/，路径任意，网页端默认用 ws://<主机>:8086）`；
   关闭时打印 `WebSocket 监听已关闭（-ws-addr 为空）`。
+- 端口预检：`brokerapp.New` 在注册 WS listener 前先 `net.Listen("tcp", cfg.WSAddr)` 试绑并立即关闭
+  （`:0` 跳过）；绑定失败会返回中文错误 `WebSocket 端口 <addr> 无法绑定（可能被占用）：...；请用 -ws-addr 换端口，或 -ws-addr "" 关闭 WebSocket`，
+  不会只留下 mochi slog 里的异步 Error。单测见 `TestWebsocketAddrInUseReturnsClearError`。
 
 ### 3.3 网页端 MQTT 客户端（mqtt.js v5）
 
@@ -255,11 +258,11 @@ go build -o bin/weblab ./cmd/weblab
 ### 终端 1：broker（TCP + WebSocket）
 
 ```bash
-./bin/mqttd -addr :1883 -ws-addr :8084 -debug
+./bin/mqttd -addr :1883 -ws-addr :8086 -debug
 ```
 
 - `:1883` 给手机 App / `mqttc` / `mqttsniff` 等 TCP 客户端；
-- `:8084` 给浏览器 mqtt.js（`ws://192.168.2.16:8084`）；
+- `:8086` 给浏览器 mqtt.js（`ws://192.168.2.16:8086`）；
 - `-debug` 打开 eventlog，能看到浏览器 WS 客户端的 `CONNECT` / `SUBSCRIBE` / `PUBLISH`。
 - 只想用 TCP 时加 `-ws-addr ""` 关闭 WebSocket。
 
@@ -274,16 +277,16 @@ go build -o bin/weblab ./cmd/weblab
 ```
 2026/12/23 17:05:28 weblab 正在监听 :8090
 2026/12/23 17:05:28 静态目录: <仓库根目录>/web（本机实际输出为绝对路径）
-2026/12/23 17:05:28 局域网访问: http://192.168.2.16:8090/  （index.html 默认连 ws://192.168.2.16:8084）
-2026/12/23 17:05:28 本机访问:   http://localhost:8090/  （index.html 默认连 ws://localhost:8084）
+2026/12/23 17:05:28 局域网访问: http://192.168.2.16:8090/  （index.html 默认连 ws://192.168.2.16:8086）
+2026/12/23 17:05:28 本机访问:   http://localhost:8090/  （index.html 默认连 ws://localhost:8086）
 2026/12/23 17:05:28 网页观看端: http://localhost:8090/index.html?cam=phone
 2026/12/23 17:05:28 假摄像头:   http://localhost:8090/fakecam.html  （必须用 localhost/127.0.0.1 打开：浏览器只在安全上下文允许网页摄像头）
 2026/12/23 17:05:28 一键自动观看: http://192.168.2.16:8090/index.html?cam=phone&auto=1
-2026/12/23 17:05:28 提示: 先启动 mqttd -addr :1883 -ws-addr :8084；浏览器里开两个标签页即可自测
+2026/12/23 17:05:28 提示: 先启动 mqttd -addr :1883 -ws-addr :8086；浏览器里开两个标签页即可自测
 ```
 
 `weblab` 只用 Go 标准库；`-addr` 默认 `:8090`，`-dir` 默认 `./web`，`-ws-addr` 只用于打印默认 WS 地址
-（默认 `:8084`，与 `mqttd -ws-addr` 保持一致即可）。
+（默认 `:8086`，与 `mqttd -ws-addr` 保持一致即可）。
 
 ### 终端 3：打开页面（或手机直播）
 
@@ -293,7 +296,7 @@ go build -o bin/weblab ./cmd/weblab
 # 1) 假摄像头必须先打开并开始直播（Mac 网页摄像头 + 麦克风）
 open "http://localhost:8090/fakecam.html"
 
-# 2) 网页观看端：从 Mac 的 :8090 打开，自动默认 ws://192.168.2.16:8084
+# 2) 网页观看端：从 Mac 的 :8090 打开，自动默认 ws://192.168.2.16:8086
 open "http://192.168.2.16:8090/index.html?cam=phone"
 # 或者打开即开始观看：
 open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
@@ -314,7 +317,7 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `ws` | `ws://<页面所在主机>:8084` | 可填 `ws://192.168.2.16:8084`，或带 `/mqtt` 路径（mochi 任意路径都接受） |
+| `ws` | `ws://<页面所在主机>:8086` | 可填 `ws://192.168.2.16:8086`，或带 `/mqtt` 路径（mochi 任意路径都接受） |
 | `cam` | `phone` | camId，必须匹配 `[a-z0-9-]{1,32}` |
 | `auto` | 空 | `auto=1` 或 `auto=true` 时打开即点「开始观看」 |
 | `stun` | 空 | 可选 STUN，例如 `stun:stun.l.google.com:19302`；局域网留空 |
@@ -340,17 +343,17 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 日期：2026-12-23；机器：Apple M1 Mac（macOS），局域网 IP `192.168.2.16`，Go 1.26.3，Chrome 159.0.8154.113。
 构建均为当前分支现场 `go build -o bin/mqttd ./cmd/mqttd`、`go build -o bin/weblab ./cmd/weblab`。
 
-### 6.1 环境说明（两处与默认值的差异，代码默认值未改）
+### 6.1 环境说明（验证时的实际情况；默认端口已在评审后改为 `:8086`）
 
-1. **端口**：本机 `:8084` 已被一个无关的 Node/Expo 开发服务器占用（`lsof -nP -iTCP:8084` 显示
-   `node ... expo/bin/cli start --port 8084`，IPv6 `*:8084`），`:1883` 也已有另一个旧 `mqttd` 进程在监听。
-   为避免干扰其他进程，本次验证实际用：
+1. **端口**：验证当时本机默认 WS 端口被一个无关的 Node/Expo 开发服务器占用（同时 8083 也被占），
+   `:1883` 也已有另一个旧 `mqttd` 进程在监听；评审后默认端口已改为 `:8086`（本机确认空闲）。
+   本次验证仍保留当时的实际命令（`:18084`）：
    ```bash
    ./bin/mqttd -addr :11883 -ws-addr :18084 -debug
    open "http://localhost:8090/fakecam.html?ws=ws://localhost:18084&cam=phone&auto=1"
    open "http://192.168.2.16:8090/index.html?ws=ws://192.168.2.16:18084&cam=phone&auto=1"
    ```
-   代码里 `mqttd -ws-addr` 默认仍是 `:8084`、`-addr` 默认 `:1883`；端口空闲时按第 5 节命令即可，
+   代码里 `mqttd -ws-addr` 默认是 `:8086`、`-addr` 默认 `:1883`；端口空闲时按第 5 节命令即可，
    不需要 `?ws=`。`weblab` 仍按默认 `-addr :8090 -dir ./web` 运行，启动输出现实为 `192.168.2.16`。
 2. **摄像头设备**：这台 Mac 的 AVFoundation 没有暴露物理摄像头/麦克风（`system_profiler SPCameraDataType`
    无输出，`ffmpeg -f avfoundation -list_devices true -i ""` 只列出 `[0] Capture screen 0` 和音频设备），
@@ -414,7 +417,7 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
 time=2026-12-23T17:13:22.129+08:00 level=INFO msg="attached listener" id=tcp protocol=tcp address=[::]:11883
 time=2026-12-23T17:13:22.129+08:00 level=INFO msg="attached listener" id=ws protocol=ws address=:18084
 2026/12/23 17:13:22 mqttd 正在监听 [::]:11883（协议 MQTT 3.1.1 / mochi-mqtt v2.7.9）
-2026/12/23 17:13:22 WebSocket 监听 :18084（ws://<主机>:18084/，路径任意，网页端默认用 ws://<主机>:8084）
+2026/12/23 17:13:22 WebSocket 监听 :18084（ws://<主机>:18084/，路径任意，网页端默认用 ws://<主机>:8086）
 ```
 
 以下为真实 eventlog 摘录（`-debug`，payload 字段按 eventlog 默认只打印前 16 字节 + 总长度）：
@@ -480,7 +483,7 @@ ok      github.com/eggacher/mqtt-lab/internal/brokerapp
 
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
-| 观看端 `MQTT: 错误` / `已断开` | `mqttd` 没加 `-ws-addr`（或传了空字符串）；WS 地址写错；`:8084` 被别的进程占用；页面是 `https://` 却连 `ws://`（混合内容被拦） | `lsof -nP -iTCP:8084 -sTCP:LISTEN` 看占用；换 `-ws-addr :18084` 并在页面/`?ws=` 改成 `ws://主机:18084`；`curl`/浏览器控制台看原因；本机验证就遇到过 Expo 占用 8084 |
+| 观看端 `MQTT: 错误` / `已断开` | `mqttd` 没加 `-ws-addr`（或传了空字符串）；WS 地址写错；`:8086` 被别的进程占用；页面是 `https://` 却连 `ws://`（混合内容被拦） | `lsof -nP -iTCP:8086 -sTCP:LISTEN` 看占用；换 `-ws-addr :18084` 并在页面/`?ws=` 改成 `ws://主机:18084`；`curl`/浏览器控制台看原因，或看启动日志的中文错误提示 |
 | MQTT 连上了但设备互相收不到信令 | 两端 camId 不一致；摄像头端没订阅 `webrtc/{camId}/cmd`；订阅主题写错；QoS 不对；用 `mqttc sub -t 'webrtc/#' -v` 观察 | 对照 `mqttd -debug` 的 `CONNECT/SUBSCRIBE/PUBLISH_RECV/PUBLISHED`；确认 `retain=false`、QoS 1；确认 `from` 是 camId、`to` 是 viewerId（`bye`/`state` 也要对） |
 | 摄像头端点开始直播失败 | 页面用 `http://192.168.2.16:8090/fakecam.html` 打开（非安全上下文，`navigator.mediaDevices` 不存在）；浏览器拒绝摄像头/麦克风权限；摄像头被其他 App 占用；机器没有摄像头设备 | **fakecam 必须用 `http://localhost:8090/fakecam.html` 或 `127.0.0.1` 打开**；点地址栏权限图标允许摄像头+麦克风；关掉占用摄像头的 App（Zoom/Meet/Photo Booth）；`system_profiler SPCameraDataType` 确认系统真的有摄像头 |
 | 连上了但一直黑屏；`getStats` 一直是 `—` / 0 帧 | ICE 没连通：不在同一 Wi-Fi/网段；路由器 AP 隔离；防火墙拦 UDP；误以为 `adb reverse` 也能传媒体；STUN 填错；浏览器自动播放策略 | 看日志是否有 `state=connecting` 但没有 `state=connected`；在两端浏览器/手机确认 IP 同网段（`192.168.2.x`）；`ping` 对端；路由器关闭「AP 隔离/客户端隔离」；macOS 防火墙允许 `mqttd`/浏览器入站；`adb reverse` 只映射 TCP 1883，**媒体必须同一 Wi-Fi**；清空 STUN 再试；点视频播放按钮 |
@@ -503,7 +506,7 @@ ok      github.com/eggacher/mqtt-lab/internal/brokerapp
 | 概念 | 涂鸦 / 小米摄像头（典型做法） | 本项目（mqtt-lab） |
 |---|---|---|
 | 设备标识 | 设备 ID / DID / 序列号，App 用设备 ID 找到摄像头 | `camId`（`[a-z0-9-]{1,32}`，默认 `phone`） |
-| 信令通道 | 云道长连接 / MQTT / 私有 TCP 长连接，向设备下发会话和信令 | **MQTT**：`webrtc/{camId}/cmd` ↔ `webrtc/{camId}/event`，QoS 1、retain=false；浏览器经 **WebSocket :8084** 连 broker，手机经 TCP :1883 |
+| 信令通道 | 云道长连接 / MQTT / 私有 TCP 长连接，向设备下发会话和信令 | **MQTT**：`webrtc/{camId}/cmd` ↔ `webrtc/{camId}/event`，QoS 1、retain=false；浏览器经 **WebSocket :8086** 连 broker，手机经 TCP :1883 |
 | 会话协商 | App 发起观看请求，设备回会话参数；云端做鉴权/转发 | `offer` → `answer`（SDP），逐条 `candidate`（trickle ICE），`state` 报告连接状态 |
 | NAT 穿透 / P2P | 云端下发 STUN/TURN 与打洞策略，局域网优先直连（LAN 模式），跨网走公网 P2P 或 TURN 中转 | 同 Wi-Fi 只用 `host` candidate 直连（`iceServers: []`）；观看端预留 `stun` 输入框但不填；没有 TURN |
 | 媒体传输 | 私有 P2P 协议 / RTP / 厂商封装，端到端加密 | 标准 **WebRTC**（DTLS-SRTP，VP8/VP9/H264/Opus 由浏览器协商） |

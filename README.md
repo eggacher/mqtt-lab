@@ -10,8 +10,8 @@
 - **抓包工具**（`cmd/mqttsniff/`）：一个能看懂 MQTT 的 TCP 代理，用 `broker/mqtt` 把客户端 ↔ broker 的
   每个报文按字段打印（`-hex` 再打原始字节）——"看协议"最快的方式。
 - **命令行客户端**（`cmd/mqttc/`）：基于 Eclipse Paho 的 `pub` / `sub`，支持 QoS 0/1/2、retain、遗嘱、`-v`。
-- **WebSocket 监听**（`mqttd -ws-addr`，默认 `:8084`）：用 mochi 的 `listeners.NewWebsocket`，浏览器里的 mqtt.js 可以连同一个 broker；
-  hooks（eventlog/auth）对 WS 客户端同样生效；mochi 用 `http.ServeMux` 注册 `"/"`，任意路径都能升级（`ws://主机:8084` 或 `/mqtt`）。
+- **WebSocket 监听**（`mqttd -ws-addr`，默认 `:8086`）：用 mochi 的 `listeners.NewWebsocket`，浏览器里的 mqtt.js 可以连同一个 broker；
+  hooks（eventlog/auth）对 WS 客户端同样生效；mochi 用 `http.ServeMux` 注册 `"/"`，任意路径都能升级（`ws://主机:8086` 或 `/mqtt`）。
 - **网页观看端**（`web/`）：`index.html` + `app.js` + `style.css`（mqtt.js v5 **vendor 进仓库**，不依赖 CDN）——
   通过 MQTT（WebSocket）交换 offer/answer/candidate/state/bye 信令，用 WebRTC 播放摄像头画面；
   状态栏 + 每 2 秒 `getStats`（framesReceived/framesDecoded/帧率/分辨率/packetsLost）+ SDP 截断信令日志；
@@ -61,8 +61,8 @@ go build -o bin/mqttd ./cmd/mqttd && go build -o bin/mqttc ./cmd/mqttc && go bui
 ### 网页看直播（3 条命令）
 
 ```bash
-# 终端 1：broker（TCP :1883 + WebSocket :8084）
-./bin/mqttd -addr :1883 -ws-addr :8084 -debug
+# 终端 1：broker（TCP :1883 + WebSocket :8086）
+./bin/mqttd -addr :1883 -ws-addr :8086 -debug
 
 # 终端 2：静态文件服务器（把 web/ 发到 :8090，启动时打印局域网地址）
 ./bin/weblab -addr :8090 -dir ./web
@@ -164,7 +164,7 @@ Paho 自动化断言：`go test -race ./interop`（QoS 0/1/2、QoS 降级、reta
   （想要完整原始字节请用 `mqttsniff`。）
 - **没有 ACL**：`auth.Hook.OnACLCheck` 一律放行；认证只区分匿名/用户密码。
 - **存储**：会话与保留消息都在内存里（mochi 默认无持久化存储 hook），进程重启即清空。
-- **监听器**：默认启用 TCP（`-addr :1883`）与 WebSocket（`-ws-addr :8084`，传空字符串关闭）；未启用 TLS/WSS / Unix socket。
+- **监听器**：默认启用 TCP（`-addr :1883`）与 WebSocket（`-ws-addr :8086`，传空字符串关闭）；未启用 TLS/WSS / Unix socket。
 - **WebRTC 直播**：只支持同一 Wi-Fi/局域网（host candidate，不配 STUN/TURN）、同时只支持一个观看端；
   信令与 WS 是明文且默认允许匿名；`fakecam` 必须用 `http://localhost:8090` 打开；详见 [`docs/webrtc.md`](docs/webrtc.md) 的「已知限制」。
 - **协议版本**：`brokerapp` 把 `MinimumProtocolVersion` 设为 4（拒绝 3.1 客户端）；

@@ -4,7 +4,7 @@
 // 常用示例：
 //
 //	mqttd -addr :1883 -debug
-//	mqttd -addr :1883 -ws-addr :8084 -debug
+//	mqttd -addr :1883 -ws-addr :8086 -debug
 //	mqttd -addr :1883 -allow-anonymous=false -auth-file users.txt
 //	mqttd -addr :1883 -debug -trace
 //	mqttd -addr :1883 -ws-addr "" -debug   # 关闭 WebSocket 监听
@@ -29,7 +29,7 @@ import (
 
 func main() {
 	addr := flag.String("addr", ":1883", "TCP 监听地址")
-	wsAddr := flag.String("ws-addr", ":8084", "WebSocket 监听地址（MQTT over WebSocket，供浏览器 mqtt.js 连接；空字符串表示关闭）")
+	wsAddr := flag.String("ws-addr", ":8086", "WebSocket 监听地址（MQTT over WebSocket，供浏览器 mqtt.js 连接；空字符串表示关闭）")
 	debug := flag.Bool("debug", false, "开启学习用事件日志（每个协议事件一行，由 internal/hooks/eventlog 输出）")
 	trace := flag.Bool("trace", false, "在 -debug 基础上打印更长的 payload 十六进制、原始报文等细节")
 	allowAnonymous := flag.Bool("allow-anonymous", true, "是否允许不带用户名的连接")
@@ -65,7 +65,7 @@ func main() {
 		if strings.HasPrefix(wsHint, ":") {
 			wsHint = "<主机>" + wsHint
 		}
-		log.Printf("WebSocket 监听 %s（ws://%s/，路径任意，网页端默认用 ws://<主机>:8084）", app.WSAddr(), wsHint)
+		log.Printf("WebSocket 监听 %s（ws://%s/，路径任意，网页端默认用 ws://<主机>:8086）", app.WSAddr(), wsHint)
 	} else {
 		log.Printf("WebSocket 监听已关闭（-ws-addr 为空）")
 	}

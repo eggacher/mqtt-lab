@@ -27,7 +27,7 @@ flowchart LR
     MOSQ -->|"TCP :1883"| LISTENER
     LISTENER --> SERVER
     BROWSER -->|"HTTP 取页面"| WEBLAB
-    BROWSER -->|"MQTT over WebSocket :8084（任意路径可升级）"| WSLISTENER
+    BROWSER -->|"MQTT over WebSocket :8086（任意路径可升级）"| WSLISTENER
     WSLISTENER --> SERVER
     EV -. "注册为 mochi Hook（先注册，只记录）" .-> SERVER
     AUTH -. "注册为 mochi Hook（后注册，决定放行）" .-> SERVER
@@ -40,7 +40,7 @@ flowchart LR
 | 层 | 位置 | 谁写的 | 职责 |
 |---|---|---|---|
 | 协议核心（broker） | `github.com/mochi-mqtt/server/v2`（依赖，不 vendored） | mochi 社区（MIT） | 连接/会话/QoS/订阅树/保留/遗嘱/keepalive |
-| 装配层 | `internal/brokerapp/` | 我们 | 把 mochi Server、hooks、TCP listener 与 WebSocket listener（`-ws-addr`，默认 `:8084`，空字符串关闭）装成 `mqttd` |
+| 装配层 | `internal/brokerapp/` | 我们 | 把 mochi Server、hooks、TCP listener 与 WebSocket listener（`-ws-addr`，默认 `:8086`，空字符串关闭）装成 `mqttd` |
 | 学习层 1：事件日志 | `internal/hooks/eventlog/` | 我们 | 实现 mochi 全部 Hook 回调，逐条按字段打印协议事件 |
 | 学习层 2：认证 | `internal/hooks/auth/` | 我们 | `-allow-anonymous` / `-auth-file` 规则 |
 | 学习层 3：抓包代理 | `cmd/mqttsniff/` | 我们 | TCP 代理，用 `broker/mqtt` 解码并逐包打印 |
@@ -96,7 +96,7 @@ flowchart TB
 - **读是每连接一个 goroutine**：`listeners/tcp.go` Accept 后调用
   `Server.EstablishConnection` → `attachClient` → `cl.Read(s.receivePacket)`。
 - **WebSocket listener**：`listeners/websocket.go` 单独起 `http.Server`，`Init` 用
-  `mux.HandleFunc("/", l.handler)` 兜底注册所有路径（所以 `ws://host:8084` 与 `/mqtt` 都能升级）；
+  `mux.HandleFunc("/", l.handler)` 兜底注册所有路径（所以 `ws://host:8086` 与 `/mqtt` 都能升级）；
   upgrader 协商 `mqtt` 子协议、只接受二进制帧，升级后把 gorilla `*websocket.Conn` 包成 `wsConn`（实现
   `net.Conn`）交给同一个 `EstablishConnection`。之后的 `attachClient` / 读 goroutine / 写循环 / hooks
   与 TCP 客户端完全一致。
@@ -226,14 +226,14 @@ main()
 
 | 层 | 进程/文件 | 职责 |
 |---|---|---|
-| 页面托管 | `cmd/weblab/`（默认 `:8090`，`-dir ./web`） | 纯标准库 `http.FileServer` 托管 `web/`，加 `Cache-Control: no-store`；启动时探测本机局域网 IP 并打印 `http://<LAN-IP>:8090/` 与默认 WS 地址 `ws://<LAN-IP>:8084`。只发静态文件，不参与 MQTT/WebRTC |
-| 信令 | `web/app.js`、`web/fakecam.js`、`web/signaling.js` + `web/vendor/mqtt.min.js`（mqtt.js v5.18.1，MIT） | 浏览器用 mqtt.js 以 `ws://<页面主机>:8084`（可被 `?ws=` 覆盖）连 broker；订阅/发布 `webrtc/{camId}/cmd|event`（QoS 1、retain=false），协议见 [`docs/webrtc.md`](webrtc.md) |
+| 页面托管 | `cmd/weblab/`（默认 `:8090`，`-dir ./web`） | 纯标准库 `http.FileServer` 托管 `web/`，加 `Cache-Control: no-store`；启动时探测本机局域网 IP 并打印 `http://<LAN-IP>:8090/` 与默认 WS 地址 `ws://<LAN-IP>:8086`。只发静态文件，不参与 MQTT/WebRTC |
+| 信令 | `web/app.js`、`web/fakecam.js`、`web/signaling.js` + `web/vendor/mqtt.min.js`（mqtt.js v5.18.1，MIT） | 浏览器用 mqtt.js 以 `ws://<页面主机>:8086`（可被 `?ws=` 覆盖）连 broker；订阅/发布 `webrtc/{camId}/cmd|event`（QoS 1、retain=false），协议见 [`docs/webrtc.md`](webrtc.md) |
 | 媒体 | 浏览器原生 `RTCPeerConnection` | 观看端加 `video`/`audio` recvonly transceiver，发 offer、收 answer/candidate、`ontrack` 播放；摄像头端加本地音视频轨、回 answer/candidate；同一 Wi-Fi 下只用 host candidate，不配 STUN/TURN |
 
 ```mermaid
 flowchart LR
     PAGE["web/index.html / fakecam.html"] -->|"HTTP :8090"| WEBLAB["cmd/weblab<br/>http.FileServer"]
-    PAGE -->|"MQTT over WS :8084<br/>offer/answer/candidate/state/bye"| MQTTD["mqttd<br/>listeners.NewWebsocket + TCP"]
+    PAGE -->|"MQTT over WS :8086<br/>offer/answer/candidate/state/bye"| MQTTD["mqttd<br/>listeners.NewWebsocket + TCP"]
     PAGE <==>|"WebRTC 媒体<br/>host candidate P2P（不经 broker）"| PEER["另一端的 RTCPeerConnection<br/>（fakecam / 手机摄像头端）"]
 ```
 

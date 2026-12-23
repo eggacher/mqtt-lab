@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 
 	mochi "github.com/mochi-mqtt/server/v2"
@@ -22,8 +23,8 @@ import (
 type Config struct {
 	// Addr 是 TCP 监听地址，默认 ":1883"。测试里传 "127.0.0.1:0" 拿随机端口。
 	Addr string
-	// WSAddr 是 WebSocket（MQTT over WebSocket）监听地址，例如 ":8084"。
-	// 空字符串表示关闭 WebSocket listener；cmd/mqttd 的 -ws-addr 默认是 ":8084"。
+	// WSAddr 是 WebSocket（MQTT over WebSocket）监听地址，例如 ":8086"。
+	// 空字符串表示关闭 WebSocket listener；cmd/mqttd 的 -ws-addr 默认是 ":8086"。
 	WSAddr string
 	// Debug 开启 eventlog hook：每个协议事件打印一行可读日志。
 	Debug bool
@@ -121,6 +122,16 @@ func New(cfg Config) (*App, error) {
 	// 所以任意路径（"/"、"/mqtt" 等）都能升级为 WebSocket；MQTT 报文走二进制帧。
 	// hooks（eventlog / auth）注册在 Server 上，对 TCP 与 WS 客户端同样生效。
 	if cfg.WSAddr != "" {
+		// 预检端口能否绑定：mochi 的 Websocket listener 在 Serve 里异步 ListenAndServe，
+		// 端口被占用时只会打一行 slog Error，命令行用户很难看懂。这里先试绑一次（:0 跳过），
+		// 失败就返回明确的中文错误。
+		if _, port, err := net.SplitHostPort(cfg.WSAddr); err != nil || port != "0" {
+			ln, err := net.Listen("tcp", cfg.WSAddr)
+			if err != nil {
+				return nil, fmt.Errorf("WebSocket 端口 %s 无法绑定（可能被占用）：%w；请用 -ws-addr 换端口，或 -ws-addr \"\" 关闭 WebSocket", cfg.WSAddr, err)
+			}
+			_ = ln.Close()
+		}
 		ws := listeners.NewWebsocket(listeners.Config{ID: "ws", Address: cfg.WSAddr})
 		if err := srv.AddListener(ws); err != nil {
 			return nil, fmt.Errorf("注册 WebSocket listener 失败（地址 %s；实际绑定发生在 Serve）: %w", cfg.WSAddr, err)
