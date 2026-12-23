@@ -14,7 +14,7 @@ import java.util.UUID
  *
  * 消息：
  * ```
- * {"v":1,"type":"offer","from":"<viewerId>","sdp":"<SDP 原文>"}
+ * {"v":1,"type":"offer","from":"<viewerId>","sdp":"<SDP 原文>","iceServers":[...]}
  * {"v":1,"type":"answer","from":"<camId>","to":"<viewerId>","sdp":"<SDP 原文>"}
  * {"v":1,"type":"candidate","from":"<viewerId|camId>","to":"<camId|viewerId>","candidate":"<cand>","sdpMid":"<mid|null>","sdpMLineIndex":0}
  * {"v":1,"type":"bye","from":"<谁发的>","to":"<谁收的>","reason":"<可选>"}
@@ -47,7 +47,12 @@ object WebrtcSignaling {
         val from: String
     }
 
-    data class Offer(override val from: String, val sdp: String) : Message
+    data class Offer(
+        override val from: String,
+        val sdp: String,
+        /** 可选字段：观看端/业务服务器下发的 ICE 服务器（形状同 RTCConfiguration.iceServers）。 */
+        val iceServers: List<IceServerEntry>? = null,
+    ) : Message
 
     data class Answer(override val from: String, val to: String?, val sdp: String) : Message
 
@@ -99,7 +104,12 @@ object WebrtcSignaling {
                     Log.w(TAG, "offer 缺少 sdp")
                     null
                 } else {
-                    Offer(from = from, sdp = sdp)
+                    // 可选的 iceServers（协议补充，向后兼容：老观看端不发就不带）
+                    val iceServers = IceServers.parseFromJson(obj.optJSONArray("iceServers"))
+                    if (iceServers != null) {
+                        Log.i(TAG, "offer 带观看端下发的 iceServers：${IceServers.summarize(iceServers)}")
+                    }
+                    Offer(from = from, sdp = sdp, iceServers = iceServers)
                 }
             }
             "answer" -> Answer(from = from, to = to, sdp = obj.optString("sdp", ""))

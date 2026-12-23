@@ -9,6 +9,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -39,6 +40,7 @@ private val TABS = listOf(
     TabItem("发布", Icons.AutoMirrored.Filled.Send),
     TabItem("消息", Icons.Filled.Email),
     TabItem("直播", Icons.Filled.PlayArrow),
+    TabItem("P2P 直播", Icons.Filled.Share),
 )
 
 @Composable
@@ -57,8 +59,14 @@ fun MqttLabApp(vm: MqttLabViewModel) {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> vm.webrtc.onHostStop()
-                Lifecycle.Event.ON_START -> vm.webrtc.onHostStart()
+                Lifecycle.Event.ON_STOP -> {
+                    vm.webrtc.onHostStop()
+                    vm.webrtcP2p.onHostStop()
+                }
+                Lifecycle.Event.ON_START -> {
+                    vm.webrtc.onHostStart()
+                    vm.webrtcP2p.onHostStart()
+                }
                 else -> Unit
             }
         }
@@ -92,7 +100,8 @@ fun MqttLabApp(vm: MqttLabViewModel) {
                 1 -> SubscribeScreen(vm = vm, subscriptions = subscriptions, connection = connection)
                 2 -> PublishScreen(vm = vm, publishResult = publishResult, connection = connection)
                 3 -> MessagesScreen(messages = messages, onClear = vm::clearMessages)
-                else -> LiveScreen(vm = vm, connection = connection)
+                4 -> LiveScreen(vm = vm, connection = connection)
+                else -> P2PLiveScreen(vm = vm, connection = connection)
             }
         }
     }

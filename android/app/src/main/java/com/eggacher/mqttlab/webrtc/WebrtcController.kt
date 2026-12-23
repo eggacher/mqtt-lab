@@ -10,6 +10,9 @@ import androidx.core.content.ContextCompat
 import com.eggacher.mqttlab.LivePhase
 import com.eggacher.mqttlab.LiveUiState
 import com.eggacher.mqttlab.MqttManager
+import org.webrtc.RTCStats
+import org.webrtc.RTCStatsCollectorCallback
+import org.webrtc.RTCStatsReport
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -62,6 +65,45 @@ object WebrtcEgl {
             Log.w("WebrtcEgl", "释放 EglBase 失败：${t.message}")
         }
         egl = null
+    }
+}
+
+/**
+ * 全局共享的 PeerConnectionFactory：旧「直播」Tab 和「P2P 直播」Tab 各自持有一个 [WebrtcController]，
+ * 但底层只用同一个 factory（首次开播时初始化，App 退出时释放）。
+ */
+object WebrtcFactory {
+    @Volatile
+    private var factory: PeerConnectionFactory? = null
+
+    fun get(context: Context): PeerConnectionFactory = synchronized(this) {
+        factory ?: create(context.applicationContext).also { factory = it }
+    }
+
+    fun release() = synchronized(this) {
+        try {
+            factory?.dispose()
+        } catch (t: Throwable) {
+            Log.w("WebrtcFactory", "释放 PeerConnectionFactory 失败：${t.message}")
+        }
+        factory = null
+    }
+
+    private fun create(appContext: Context): PeerConnectionFactory {
+        PeerConnectionFactory.initialize(
+            PeerConnectionFactory.InitializationOptions.builder(appContext)
+                .setEnableInternalTracer(false)
+                .setFieldTrials("")
+                .createInitializationOptions(),
+        )
+        Logging.enableLogToDebugOutput(Logging.Severity.LS_WARNING)
+        val eglContext = WebrtcEgl.get().eglBaseContext
+        val created = PeerConnectionFactory.builder()
+            .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglContext, true, true))
+            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglContext))
+            .createPeerConnectionFactory()
+        Log.i("WebrtcFactory", "PeerConnectionFactory 已初始化（stream-webrtc-android，Unified Plan）")
+        return created
     }
 }
 
@@ -121,6 +163,11 @@ class WebrtcController(
     private var camId = WebrtcSignaling.DEFAULT_CAM_ID
     private var released = false
 
+    /** 当前开播时传入的 ICE 配置（STUN/TURN + 是否用观看端下发的）；旧「直播」Tab 传默认值（不用 STUN/TURN）。 */
+    private var activeIceConfig = IceConfig()
+
+    private var statsPollToken = 0
+
     private val pendingLocalCandidates = mutableListOf<IceCandidate>()
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
 
@@ -132,7 +179,7 @@ class WebrtcController(
      * 打开「开始直播」开关：初始化工厂（首次）、开始采集 + 预览、订阅 cmd 主题。
      * 未连接 broker、camId 非法或资源初始化失败时置为错误状态并返回 false。
      */
-    fun start(camIdRaw: String): Boolean {
+    fun start(camIdRaw: String, iceConfig: IceConfig = IceConfig()): Boolean {
         val targetCamId = camIdRaw.trim()
         if (!WebrtcSignaling.isValidCamId(targetCamId)) {
             reportError("camId 无效：需匹配 [a-z0-9-]{1,32}，例如 phone")
@@ -149,6 +196,7 @@ class WebrtcController(
             }
             if (_state.value.streaming) return true
             camId = targetCamId
+            activeIceConfig = iceConfig
             try {
                 ensureFactoryLocked()
                 ensureVideoTrackLocked()
@@ -181,9 +229,15 @@ class WebrtcController(
                     detail = "已订阅 ${WebrtcSignaling.cmdTopic(camId)}，等待观看端 offer…",
                     connectedAtMs = null,
                     micEnabled = micOn,
+                    diagnostics = P2pDiagnostics(
+                        iceSource = describeAppIceConfig(activeIceConfig),
+                    ),
                 )
             }
-            Log.i(TAG, "直播已开始 camId=$camId mic=$micOn 订阅=${WebrtcSignaling.cmdTopic(camId)}")
+            Log.i(
+                TAG,
+                "直播已开始 camId=$camId mic=$micOn 订阅=${WebrtcSignaling.cmdTopic(camId)} ICE=${describeAppIceConfig(activeIceConfig)}",
+            )
             return true
         }
     }
@@ -208,6 +262,7 @@ class WebrtcController(
                     detail = "已关闭直播（已退订 ${WebrtcSignaling.cmdTopic(camId)}）",
                     connectedAtMs = null,
                     micEnabled = micOn,
+                    diagnostics = P2pDiagnostics(iceSource = describeAppIceConfig(activeIceConfig)),
                 )
             }
             Log.i(TAG, "直播已停止 camId=$camId")
@@ -373,12 +428,8 @@ class WebrtcController(
                     runCatching { mqtt.unsubscribe(WebrtcSignaling.cmdTopic(camId)) }
                 }
                 stopMediaLocked()
-                try {
-                    factory?.dispose()
-                } catch (t: Throwable) {
-                    Log.w(TAG, "释放 PeerConnectionFactory 失败：${t.message}")
-                }
                 factory = null
+                WebrtcFactory.release()
                 WebrtcEgl.release()
                 _state.update { LiveUiState(camId = camId, detail = "已释放 WebRTC 资源") }
                 Log.i(TAG, "WebrtcController 已释放")
@@ -419,7 +470,7 @@ class WebrtcController(
         }
         runOnMain {
             when (message) {
-                is WebrtcSignaling.Offer -> handleOffer(message.from, message.sdp)
+                is WebrtcSignaling.Offer -> handleOffer(message.from, message.sdp, message.iceServers)
                 is WebrtcSignaling.Candidate -> {
                     if (message.to == null || message.to == camId) {
                         handleRemoteCandidate(message)
@@ -445,7 +496,7 @@ class WebrtcController(
      * → setRemoteDescription(offer) → createAnswer → setLocalDescription → 发 answer
      * → 发 state=connecting → trickle candidate。
      */
-    private fun handleOffer(viewerId: String, sdp: String) {
+    private fun handleOffer(viewerId: String, sdp: String, offerIceServers: List<IceServerEntry>? = null) {
         synchronized(lock) {
             if (!_state.value.streaming) {
                 Log.w(TAG, "未开播，忽略来自 $viewerId 的 offer")
@@ -478,8 +529,21 @@ class WebrtcController(
             pendingLocalCandidates.clear()
             pendingRemoteCandidates.clear()
 
-            // 同一 Wi-Fi：不配 STUN/TURN，只收集 host candidate
-            val config = PeerConnection.RTCConfiguration(emptyList()).apply {
+            // ICE 服务器选择（协议补充）：offer 带 iceServers 且 App 开关「使用观看端下发的 ICE 服务器」为开
+            // → 本次会话用观看端下发的；否则用 App 里自己配的（旧「直播」Tab 两者都为空 → 只用 host candidate）。
+            val appEntries = activeIceConfig.toEntries()
+            val useViewer = activeIceConfig.useViewerProvided && offerIceServers != null
+            val chosenEntries = if (useViewer) offerIceServers!! else appEntries
+            val iceServers = IceServers.toWebrtcIceServers(chosenEntries)
+            val iceSource = when {
+                useViewer -> "观看端下发（${IceServers.summarize(chosenEntries)}）"
+                activeIceConfig.useViewerProvided && offerIceServers == null ->
+                    "App 配置（${IceServers.summarize(chosenEntries)}；offer 未带 iceServers）"
+                else -> describeAppIceConfig(activeIceConfig)
+            }
+            Log.i(TAG, "本次会话 ICE 服务器来源：$iceSource，共 ${iceServers.size} 条")
+
+            val config = PeerConnection.RTCConfiguration(iceServers).apply {
                 sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
                 continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             }
@@ -525,15 +589,28 @@ class WebrtcController(
                 }
             }
 
+            val nowMs = System.currentTimeMillis()
             _state.update {
                 it.copy(
                     phase = LivePhase.Connecting,
                     viewerId = viewerId,
                     connectedAtMs = null,
                     detail = "收到 offer（$viewerId），正在生成 answer…",
+                    diagnostics = P2pDiagnostics(
+                        iceSource = iceSource,
+                        timeline = listOf(
+                            IceTimelineEntry(
+                                atMs = nowMs,
+                                clock = IceCandidateParser.clock(nowMs),
+                                event = "收到 offer",
+                                detail = "viewer=$viewerId · $iceSource",
+                            )
+                        ),
+                    ),
                 )
             }
             Log.i(TAG, "收到 offer from=$viewerId（${sdp.length} chars），开始协商")
+            startStatsPollingLocked(newPc)
 
             newPc.setRemoteDescription(
                 object : MainSdpObserver(mainHandler) {
@@ -628,6 +705,10 @@ class WebrtcController(
                 return
             }
             val candidate = IceCandidate(message.sdpMid, message.sdpMLineIndex, message.candidate)
+            // 诊断面板：远端候选（按协议信令 candidate 串解析类型/地址/端口/raddr）
+            IceCandidateParser.parse(message.candidate, message.sdpMid, direction = "remote")?.let {
+                addRemoteCandidate(it)
+            }
             if (!remoteDescriptionSet) {
                 pendingRemoteCandidates.add(candidate)
                 Log.d(TAG, "缓冲远端 candidate（remoteDescription 尚未设置完成）：${message.candidate.take(80)}")
@@ -696,6 +777,7 @@ class WebrtcController(
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
                 onMainIfCurrent { self ->
                     Log.i(TAG, "iceConnectionState -> $newState")
+                    appendTimeline("ICE $newState")
                     val viewer = currentViewerId
                     when (newState) {
                         PeerConnection.IceConnectionState.CONNECTED,
@@ -794,13 +876,20 @@ class WebrtcController(
             }
 
             override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {
-                onMainIfCurrent { Log.d(TAG, "iceGatheringState -> $newState") }
+                onMainIfCurrent {
+                    Log.d(TAG, "iceGatheringState -> $newState")
+                    appendTimeline("gathering $newState")
+                }
             }
 
             override fun onIceCandidate(candidate: IceCandidate?) {
                 val c = candidate ?: return
                 if (c.sdp.isNullOrEmpty()) return
                 onMainIfCurrent {
+                    // 诊断面板：本地候选（从 IceCandidate.sdp 解析 typ=/raddr/rport）
+                    IceCandidateParser.parse(c.sdp, c.sdpMid, direction = "local")?.let {
+                        addLocalCandidate(it)
+                    }
                     synchronized(lock) {
                         val viewer = currentViewerId ?: return@onMainIfCurrent
                         if (!answerSent) {
@@ -822,7 +911,13 @@ class WebrtcController(
             }
 
             override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent?) {
-                onMainIfCurrent { Log.i(TAG, "选中候选对：${event?.local} <-> ${event?.remote}") }
+                onMainIfCurrent {
+                    Log.i(TAG, "选中候选对：${event?.local} <-> ${event?.remote}")
+                    appendTimeline(
+                        "选中候选对变化",
+                        "${describeCandidatePairEvent(event?.local)} ↔ ${describeCandidatePairEvent(event?.remote)}",
+                    )
+                }
             }
 
             override fun onAddStream(stream: MediaStream?) {
@@ -905,19 +1000,7 @@ class WebrtcController(
 
     private fun ensureFactoryLocked() {
         if (factory != null) return
-        PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(appContext)
-                .setEnableInternalTracer(false)
-                .setFieldTrials("")
-                .createInitializationOptions(),
-        )
-        Logging.enableLogToDebugOutput(Logging.Severity.LS_WARNING)
-        val eglContext = WebrtcEgl.get().eglBaseContext
-        factory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglContext, true, true))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglContext))
-            .createPeerConnectionFactory()
-        Log.i(TAG, "PeerConnectionFactory 已初始化（stream-webrtc-android，Unified Plan）")
+        factory = WebrtcFactory.get(appContext)
     }
 
     private fun ensureVideoTrackLocked() {
@@ -1038,7 +1121,10 @@ class WebrtcController(
 
     /** 关闭并释放一个 PC（先 close 再 dispose，避免回调继续打到旧 PC）。 */
     private fun closePeerConnectionLocked(target: PeerConnection) {
-        if (pc === target) pc = null
+        if (pc === target) {
+            pc = null
+            stopStatsPollingLocked()
+        }
         answerSent = false
         remoteDescriptionSet = false
         pendingLocalCandidates.clear()
@@ -1059,6 +1145,7 @@ class WebrtcController(
 
     /** 关闭 PC、停止采集、释放轨道与相机（工厂与 EglBase 保留，下次开播可复用）。 */
     private fun stopMediaLocked() {
+        stopStatsPollingLocked()
         val oldPc = pc
         pc = null
         if (oldPc != null) closePeerConnectionLocked(oldPc)
@@ -1118,6 +1205,187 @@ class WebrtcController(
         }
         audioSource = null
         audioAddedToPc = false
+    }
+
+    // ------------------------------------------------------------------
+    // 诊断面板：候选列表 / 时间线 / getStats（每 2 秒）
+    // ------------------------------------------------------------------
+
+    private fun describeAppIceConfig(config: IceConfig): String {
+        val summary = IceServers.summarize(config.toEntries())
+        return when {
+            config.isEmpty && !config.useViewerProvided -> "未使用 ICE 服务器（仅 host）"
+            config.isEmpty -> "App 未配 STUN/TURN（仅 host）· 开关：使用观看端下发"
+            else -> "App 配置（$summary）" + if (config.useViewerProvided) " · 开关：使用观看端下发" else ""
+        }
+    }
+
+    private fun appendTimeline(event: String, detail: String = "") {
+        val nowMs = System.currentTimeMillis()
+        _state.update { st ->
+            val entry = IceTimelineEntry(atMs = nowMs, clock = IceCandidateParser.clock(nowMs), event = event, detail = detail)
+            st.copy(
+                diagnostics = st.diagnostics.copy(
+                    timeline = (st.diagnostics.timeline + entry).takeLast(MAX_TIMELINE_ENTRIES),
+                )
+            )
+        }
+    }
+
+    private fun addLocalCandidate(info: CandidateInfo) {
+        var added = false
+        _state.update { st ->
+            val list = st.diagnostics.localCandidates
+            if (list.any { it.raw == info.raw && it.mid == info.mid }) {
+                st
+            } else {
+                added = true
+                st.copy(diagnostics = st.diagnostics.copy(localCandidates = list + info))
+            }
+        }
+        if (added) Log.i(TAG, "本地候选：${info.label}")
+    }
+
+    private fun addRemoteCandidate(info: CandidateInfo) {
+        var added = false
+        _state.update { st ->
+            val list = st.diagnostics.remoteCandidates
+            if (list.any { it.raw == info.raw && it.mid == info.mid }) {
+                st
+            } else {
+                added = true
+                st.copy(diagnostics = st.diagnostics.copy(remoteCandidates = list + info))
+            }
+        }
+        if (added) Log.i(TAG, "远端候选：${info.label}")
+    }
+
+    private fun describeCandidatePairEvent(candidate: IceCandidate?): String {
+        val text = candidate?.sdp ?: return "?"
+        IceCandidateParser.parse(text)?.let { return it.label }
+        return text.takeLast(60)
+    }
+
+    /** 每 2 秒调一次 pc.getStats()，把选中候选对/ RTT / 字节数刷进诊断面板。 */
+    private fun startStatsPollingLocked(target: PeerConnection) {
+        stopStatsPollingLocked()
+        val token = statsPollToken
+        val tick = object : Runnable {
+            override fun run() {
+                if (token != statsPollToken) return
+                if (pc !== target) return
+                try {
+                    target.getStats(object : RTCStatsCollectorCallback {
+                        override fun onStatsDelivered(report: RTCStatsReport?) {
+                            if (report == null) return
+                            runOnMain {
+                                if (token != statsPollToken) return@runOnMain
+                                if (pc !== target) return@runOnMain
+                                applyStats(report)
+                            }
+                        }
+                    })
+                } catch (t: Throwable) {
+                    Log.w(TAG, "getStats 调用失败：${t.message}")
+                }
+                mainHandler.postDelayed(this, STATS_POLL_INTERVAL_MS)
+            }
+        }
+        mainHandler.postDelayed(tick, STATS_POLL_INTERVAL_MS)
+    }
+
+    private fun stopStatsPollingLocked() {
+        statsPollToken++
+    }
+
+    private fun applyStats(report: RTCStatsReport) {
+        val localCands = HashMap<String, RTCStats>()
+        val remoteCands = HashMap<String, RTCStats>()
+        var bestPair: RTCStats? = null
+        var bestScore = -1.0
+        val selectedPairIds = report.statsMap.values
+            .filter { it.type == "transport" }
+            .mapNotNull { it.members["selectedCandidatePairId"] as? String }
+            .toSet()
+        for (s in report.statsMap.values) {
+            when (s.type) {
+                "local-candidate" -> localCands[s.id] = s
+                "remote-candidate" -> remoteCands[s.id] = s
+                "candidate-pair" -> {
+                    val m = s.members
+                    val state = m["state"] as? String ?: ""
+                    val nominated = m["nominated"] as? Boolean ?: false
+                    val selected = m["selected"] as? Boolean ?: false
+                    if (state == "succeeded" && (nominated || selected || s.id in selectedPairIds)) {
+                        val sent = number(m["bytesSent"]) ?: 0.0
+                        val recv = number(m["bytesReceived"]) ?: 0.0
+                        val score = sent + recv + if (s.id in selectedPairIds || selected) 1e30 else 0.0
+                        if (score >= bestScore) {
+                            bestScore = score
+                            bestPair = s
+                        }
+                    }
+                }
+            }
+        }
+        val nowMs = System.currentTimeMillis()
+        val pair = bestPair
+        if (pair == null) {
+            _state.update {
+                it.copy(diagnostics = it.diagnostics.copy(selectedPair = null, statsAtMs = nowMs))
+            }
+            return
+        }
+        val m = pair.members
+        val localId = m["localCandidateId"] as? String
+        val remoteId = m["remoteCandidateId"] as? String
+        val localInfo = candidateFromStats(localId?.let { localCands[it] }, "local")
+        val remoteStat = candidateFromStats(remoteId?.let { remoteCands[it] }, "remote")
+        val remoteInfo = remoteStat
+        val pairInfo = CandidatePairInfo(
+            localType = localInfo?.type ?: "",
+            remoteType = remoteInfo?.type ?: "",
+            localText = localInfo?.label ?: (localId ?: "?"),
+            remoteText = remoteInfo?.label ?: (remoteId ?: "?"),
+            rttMs = number(m["currentRoundTripTime"])?.let { it * 1000.0 },
+            bytesSent = number(m["bytesSent"])?.toLong() ?: 0L,
+            bytesReceived = number(m["bytesReceived"])?.toLong() ?: 0L,
+            state = m["state"] as? String ?: "",
+            nominated = m["nominated"] as? Boolean ?: false,
+            selected = m["selected"] as? Boolean ?: false,
+        )
+        _state.update {
+            it.copy(
+                diagnostics = it.diagnostics.copy(
+                    selectedPair = pairInfo,
+                    statsAtMs = nowMs,
+                )
+            )
+        }
+    }
+
+    private fun candidateFromStats(s: RTCStats?, direction: String): CandidateInfo? {
+        if (s == null) return null
+        val m = s.members
+        val type = (m["candidateType"] as? String)?.lowercase() ?: return null
+        val address = (m["address"] as? String) ?: (m["ip"] as? String) ?: ""
+        val port = number(m["port"])?.toInt() ?: 0
+        val protocol = (m["protocol"] as? String)?.lowercase() ?: ""
+        return CandidateInfo(
+            type = type,
+            address = address,
+            port = port,
+            protocol = protocol,
+            raddr = m["relatedAddress"] as? String,
+            rport = number(m["relatedPort"])?.toInt(),
+            direction = direction,
+            raw = "stats:${s.id}",
+        )
+    }
+
+    private fun number(v: Any?): Double? = when (v) {
+        is Number -> v.toDouble()
+        else -> null
     }
 
     private fun hasPermission(permission: String): Boolean =
@@ -1209,5 +1477,7 @@ class WebrtcController(
         const val MIN_VIDEO_BITRATE_BPS = 300_000
         const val MAX_VIDEO_BITRATE_BPS = 2_500_000
         const val ICE_DISCONNECT_GRACE_MS = 5000L
+        const val STATS_POLL_INTERVAL_MS = 2000L
+        const val MAX_TIMELINE_ENTRIES = 40
     }
 }

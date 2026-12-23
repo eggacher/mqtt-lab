@@ -1,5 +1,6 @@
 package com.eggacher.mqttlab
 
+import com.eggacher.mqttlab.webrtc.P2pDiagnostics
 import java.util.UUID
 
 /** 连接状态栏使用的四种状态，对应 HiveMQ 客户端状态与自动重连过程。 */
@@ -110,4 +111,6 @@ data class LiveUiState(
     val micEnabled: Boolean = false,
     /** 当前使用前置摄像头（用于镜像预览）。 */
     val frontCamera: Boolean = false,
+    /** 「P2P 直播」Tab 的候选/候选对诊断（旧「直播」Tab 也可以看，但 UI 只在 P2P Tab 展示）。 */
+    val diagnostics: P2pDiagnostics = P2pDiagnostics(),
 )
