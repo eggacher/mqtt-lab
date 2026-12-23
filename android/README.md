@@ -366,7 +366,7 @@ android/
 │           │   ├── WebrtcSignaling.kt    # 信令协议编解码（org.json）
 │           │   └── WebrtcController.kt   # PeerConnection 生命周期 + 采集 + 预览 + 共享 EglBase
 │           └── ui/
-│               ├── MqttLabApp.kt     # 顶部状态条 + 底部 5 Tab + 前后台切换
+│               ├── MqttLabApp.kt     # 顶部状态条 + 底部 6 Tab + 前后台切换
 │               ├── ConnectionScreen.kt
 │               ├── SubscribeScreen.kt
 │               ├── PublishScreen.kt
@@ -379,6 +379,18 @@ android/
 ├── gradle/wrapper/                   # Gradle 9.4.1 wrapper
 └── local.properties                  # 本机 SDK 路径（gitignored）
 ```
+
+## P2P 直播 Tab
+
+第六个 Tab 复用直播采集和信令，默认 camId 为 `phone-p2p`；旧直播默认 `phone`。两个 Tab 不能同时推流，启动一个会停止另一个。先连接 MQTT broker，配置 STUN（每行一个 URL；默认 `stun:stun.miwifi.com:3478` 和 `stun:stun.chat.bilibili.com:3478`），按需填写 TURN URL、username 和 credential，然后开启直播。配置保存在设备私有 SharedPreferences；TURN 凭据明文存储，实验时请使用短期凭据。
+
+默认启用「使用观看端下发的 ICE 服务器」：offer 含 `iceServers` 时，本次会话使用该列表；缺少字段或关闭开关时使用 App 配置。旧直播仍只使用 host 候选。更改配置需先停止直播；一个摄像头同时只支持一个观看端。
+
+诊断面板展示信令交换的本地和远端候选，以及每两秒从 getStats 读取的选中候选对、RTT、字节数和带毫秒时间的 ICE 状态变化。两端 host 为「局域网直连」；有 srflx/prflx 且无 relay 为「打洞直连」；任一端 relay 为「TURN 中继」。候选类型不保证连接成功；实际连接还取决于双方 NAT、防火墙和 TURN 配置。候选地址可能被 WebRTC 隐藏。
+
+局域网验证：手机和电脑连接同一网络，App 连接 `192.168.2.16:1883`，开启 P2P 直播，在观看端连接该 broker 并选择 `phone-p2p`。4G 验证：手机关闭 Wi-Fi 并连接 `broker.emqx.io:1883`，电脑观看端使用 `wss://broker.emqx.io:8084/mqtt`，双方配置 STUN，观察视频及候选对；结束后恢复 Wi-Fi 和本地 broker。公共 broker 上信令公开，仅供实验，勿传敏感信息。STUN 不能保证所有 NAT 可直连，必要时配置可用 TURN。
+
+Mac 上运行 `go run ./cmd/stuncheck` 可检查 STUN Binding；本次网络测试两个默认服务器及 Google 备选均有响应。真机局域网和 4G 测试因设备 USB 断开尚未完成，不能据此宣称视频或打洞成功。
 
 ## 已知限制
 

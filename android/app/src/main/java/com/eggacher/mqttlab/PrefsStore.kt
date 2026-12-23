@@ -84,6 +84,40 @@ class PrefsStore(context: Context) {
 
     fun saveLiveCamId(value: String) = prefs.edit().putString(KEY_LIVE_CAM_ID, value).apply()
 
+    // ---- 「P2P 直播」Tab：camId + ICE 服务器配置 ----
+
+    fun loadP2pCamId(default: String): String =
+        prefs.getString(KEY_P2P_CAM_ID, default) ?: default
+
+    fun saveP2pCamId(value: String) = prefs.edit().putString(KEY_P2P_CAM_ID, value).apply()
+
+    fun loadP2pStunUrls(default: String): String =
+        prefs.getString(KEY_P2P_STUN_URLS, default) ?: default
+
+    fun saveP2pStunUrls(value: String) = prefs.edit().putString(KEY_P2P_STUN_URLS, value).apply()
+
+    fun loadP2pTurnUrls(default: String): String =
+        prefs.getString(KEY_P2P_TURN_URLS, default) ?: default
+
+    fun saveP2pTurnUrls(value: String) = prefs.edit().putString(KEY_P2P_TURN_URLS, value).apply()
+
+    fun loadP2pTurnUsername(default: String): String =
+        prefs.getString(KEY_P2P_TURN_USERNAME, default) ?: default
+
+    fun saveP2pTurnUsername(value: String) = prefs.edit().putString(KEY_P2P_TURN_USERNAME, value).apply()
+
+    fun loadP2pTurnCredential(default: String): String =
+        prefs.getString(KEY_P2P_TURN_CREDENTIAL, default) ?: default
+
+    fun saveP2pTurnCredential(value: String) =
+        prefs.edit().putString(KEY_P2P_TURN_CREDENTIAL, value).apply()
+
+    fun loadP2pUseViewerIce(default: Boolean): Boolean =
+        prefs.getBoolean(KEY_P2P_USE_VIEWER_ICE, default)
+
+    fun saveP2pUseViewerIce(value: Boolean) =
+        prefs.edit().putBoolean(KEY_P2P_USE_VIEWER_ICE, value).apply()
+
     private companion object {
         const val KEY_HOST = "host"
         const val KEY_PORT = "port"
@@ -106,5 +140,11 @@ class PrefsStore(context: Context) {
         const val KEY_PUB_QOS = "publish_qos"
         const val KEY_PUB_RETAIN = "publish_retain"
         const val KEY_LIVE_CAM_ID = "live_cam_id"
+        const val KEY_P2P_CAM_ID = "p2p_cam_id"
+        const val KEY_P2P_STUN_URLS = "p2p_stun_urls"
+        const val KEY_P2P_TURN_URLS = "p2p_turn_urls"
+        const val KEY_P2P_TURN_USERNAME = "p2p_turn_username"
+        const val KEY_P2P_TURN_CREDENTIAL = "p2p_turn_credential"
+        const val KEY_P2P_USE_VIEWER_ICE = "p2p_use_viewer_ice"
     }
 }
