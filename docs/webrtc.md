@@ -372,6 +372,7 @@ open "http://192.168.2.16:8090/index.html?cam=phone&auto=1"
    （设备 label 显示 `/tmp/fakecam-720p.y4m`，本地轨道 1280×720 · 30 fps · video=1 · audio=1）。
    在有物理摄像头的 Mac 上，去掉 `--use-fake-*` 三个 flag、正常打开 `fakecam.html` 并允许摄像头/麦克风权限即可，
    页面和代码不需要改动；**本次未能验证真实物理摄像头画面（设备不存在）**。
+   真实摄像头（手机后摄/前摄 + 麦克风）与网页观看端的联调见第 7 节「真机联调（浏览器 ↔ 手机）」。
 3. **截图方式**：本机 `screencapture -x` 直接由当前进程调用会报 `could not create image from display`
    （屏幕录制权限问题），所以通过 Terminal 执行 `screencapture -x`（Terminal 有屏幕录制权限）截全屏，
    仍是用 `open` 打开 Chrome 页面后截的 Mac 屏幕。
@@ -477,7 +478,202 @@ ok      github.com/eggacher/mqtt-lab/internal/brokerapp
 
 ---
 
-## 7. 排障
+## 7. 真机联调（浏览器 ↔ 手机）
+
+日期：2026-12-23。手机 OnePlus PHK110（`c0857d8`，Android 16 / SDK 36，Wi-Fi `192.168.2.15`），Mac `192.168.2.16`（同一 Wi-Fi）。
+两端都是 main 上的代码（PR #4 的网页观看端 + PR #5 的 Android 直播页，main = `a175c06`），**联调过程中没有改业务代码**就跑通了全部 8 项。
+
+### 7.1 环境与端口（避开 owner 占用 `:1883` 的 mqttd）
+
+本机 `:1883` 一直是 owner 自己起的 mqttd（`pid 31178`），本次全程不动它，另起一个 `:18830` + `:8086` 的实例：
+
+```bash
+# 分支 / 构建
+git switch -C integration/browser-phone origin/main
+go build -o bin/mqttd ./cmd/mqttd && go build -o bin/weblab ./cmd/weblab && go build -o bin/mqttc ./cmd/mqttc
+cd android && JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" ./gradlew :app:assembleDebug
+adb -s c0857d8 install -r app/build/outputs/apk/debug/app-debug.apk
+
+# 终端 1：broker（TCP :18830 + WebSocket :8086）
+./bin/mqttd -addr :18830 -ws-addr :8086 -debug
+
+# 终端 2：网页静态服务
+./bin/weblab -addr :8090 -ws-addr :8086
+
+# 终端 3：浏览器打开观看页（不要带 auto=1，手动点「开始观看」才有用户手势、能带声音自动播放）
+open 'http://127.0.0.1:8090/?ws=ws://192.168.2.16:8086&cam=phone'
+```
+
+手机 App：「连接」页 Host `192.168.2.16` / Port `18830`（同一 Wi-Fi 直连 broker，不用 `adb reverse`）→ Connect → 切到「直播」页。
+
+> 浏览器是用带 `--remote-debugging-port` 的独立 profile 启动的（`/tmp/chrome-webrtc-phone`、`/tmp/chrome-webrtc-phone2`），
+> 用 CDP 脚本点按钮 / 读 DOM / 读 `getStats()`，页面代码没有改动；两个观看端用不同 profile 是为了让 mqtt.js 的 `clientId=viewer-phone-<viewerId>` 不撞车。
+
+### 7.2 8 项验证结果
+
+| # | 操作 | 结果 | 证据 |
+|---|---|---|---|
+| 1 | App 直播页打开开关；再点网页「开始观看」 | **PASS**：App 订阅 `webrtc/phone/cmd@qos1`（SUBACK reason_codes=[1]）；`mqttd -debug` 看到手机 TCP `CONNECT`（`192.168.2.15:45332`）与浏览器 WS `CONNECT`（`viewer-phone-17af50c8`，`192.168.2.16:49902`）+ 订阅 `webrtc/phone/event@qos1` + 发 `offer` | 7.4 的 eventlog 摘录；`docs/webrtc/phone-05-phone-subscription.png` |
+| 2 | 网页点「开始观看」→ 收到 answer / candidate → 出画面 | **PASS**：日志依次 `TX offer` → `RX answer` → `ontrack video` → `RX candidate` → `addIceCandidate 成功` → `ICE connected` → `PC connected` → `state=connected`；`getStats`：`640×360 / 30 fps / packetsLost 6 / framesReceived 2056`（刚连上时 270×480，带宽爬升后 640×360）；**点按钮 → 出第一帧 0.47–0.69 s**（四次：545 / 494 / 691 / 470 ms，其中 ICE 连通 250–514 ms，详见 7.5） | `docs/webrtc/phone-02-viewer.png`、`docs/webrtc/phone-01-phone-live.png`；7.4 日志与 7.5 时延表 |
+| 3 | App 先开麦克风（`RECORD_AUDIO` 已授权）再开播 → 网页有声音 | **PASS**：App `音频轨道已创建（enabled=true）`、`直播已开始 … mic=true`；网页 `ontrack audio`、`audioTracks=audio:live`；audio inbound `packetsReceived=706 bytesReceived=26986 totalAudioEnergy=0.000248… totalSamplesDuration=11.43s`（后续 48 s 时 `2421 包 / 97791 B / energy=0.00688`）；`<video muted=false>` 且未被浏览器拦截 | 7.5 的 audio getStats 摘录；`docs/webrtc/phone-01-phone-live.png`（手机端「含麦克风 / 麦克风开」） |
+| 4 | App 观看中点「切换到前置摄像头」 | **PASS**：App `切换摄像头完成：front=true`；网页不断流（`framesReceived 2262→3484`，30 fps，分辨率升到 960×540，`packetsLost 6→48`：切换瞬间相机重开丢了几帧，没有断开/重协商） | `docs/webrtc/phone-02-viewer.png`（前摄画面是 Mac 屏幕的“自拍”） |
+| 5 | 网页点「挂断」→ App 回等待；再点「开始观看」 | **PASS**：网页 `用户点击挂断` → `TX bye reason=user_hangup` → `bye 已发布（QoS 1）` → 退订/断开；App 提示 `观看端已挂断（user_hangup），等待新的 offer…`；再点「开始观看」新 viewer `6dc7da15` 连接成功（出首帧 545 ms） | 7.4 日志；7.5 时延表 |
+| 6 | 开第二个观看页（另一个 Chrome profile） | **PASS**：第一个 viewer `b5df4ca2` 横幅「已被新观看端替换」+ `RX bye … reason=replaced` + 退订/断开；App `观看端替换：向旧观看端 b5df4ca2 发送 bye(replaced)`；第二个 viewer `7e37f268` 691 ms 出首帧（1280×720 / 30 fps） | `docs/webrtc/phone-03-replaced.png`（左：旧观看端；右：新观看端播放中） |
+| 7 | App 关「开始直播」开关 | **PASS**：第二个观看页横幅「摄像头端结束了会话（reason=stopped）」+ `RX bye … reason=stopped` + 退订/断开；App 回到 `Disconnected · 空闲`、`已关闭直播（已退订 webrtc/phone/cmd）` | `docs/webrtc/phone-04-stopped.png` |
+| 8 | App 切后台 10 秒再回来 | **PASS**：App `切后台：已暂停相机采集（PeerConnection 保持）`（18:10:41.107）→ `回前台：已恢复相机采集`（18:10:50.296）；网页 `PC: 已连接` 保持、无 banner，`framesReceived 531→721`、`30 fps`、`960×540`、`packetsLost 0`、audio `bytesReceived 36274→66567`（音频在后台没停） | 7.4 日志 + 7.5 stats |
+
+### 7.3 截图（`screencapture -x` 与 `adb exec-out screencap`，均 < 1MB）
+
+1. `docs/webrtc/phone-01-phone-live.png`（766 KB，手机截屏）：手机直播页 `Connected · 观看中 时长 01:02`，
+   `viewerId=ee47482b · camId=phone · 含麦克风`，前摄本地预览，开始直播 / 麦克风开关都开着，
+   状态栏顶部 `Connected tcp://192.168.2.16:18830`。
+2. `docs/webrtc/phone-02-viewer.png`（729 KB，Mac 截屏）：网页观看端播放中（前摄画面拍到了 Mac 自己），
+   状态栏 `MQTT: 已连接 / PC: 已连接 / 摄像头: 已连接 / viewerId: 17af50c8`，
+   `getStats` 面板 `framesReceived 4083 / framesDecoded 4097 / 30.0 fps / 640×360 / packetsLost 54 / 23.91 MB`，
+   右下日志面板 `addIceCandidate 成功 → ICE connectionState=connected → PC connectionState=connected → state ← web … connected`。
+3. `docs/webrtc/phone-03-replaced.png`（652 KB，Mac 截屏，两个 Chrome 窗口并排）：左窗 `已被新观看端替换`
+   （`MQTT: 已断开 / PC: 已关闭 / viewerId: b5df4ca2`），右窗新观看端 `viewerId: 7e37f268` 正在播放前摄画面（1280×720）。
+4. `docs/webrtc/phone-04-stopped.png`（569 KB，Mac 截屏）：两个观看端的横幅分别是「已被新观看端替换」和
+   「摄像头端结束了会话（reason=stopped）」。
+5. `docs/webrtc/phone-05-phone-subscription.png`（288 KB，手机截屏）：App「订阅」页里 `webrtc/phone/cmd` →
+   `SUBACK: 授予 QoS 1（请求 QoS 1）`，说明信令订阅登记进了现有订阅列表。
+
+![手机直播页观看中（前摄预览、含麦克风）](webrtc/phone-01-phone-live.png)
+
+![网页观看端通过 WebSocket 信令 + WebRTC 播放手机前摄画面（getStats 与信令日志）](webrtc/phone-02-viewer.png)
+
+![第二个观看页打开后：左窗“已被新观看端替换”，右窗新观看端播放中](webrtc/phone-03-replaced.png)
+
+![App 关闭直播开关：观看端显示“摄像头端结束了会话（reason=stopped）”](webrtc/phone-04-stopped.png)
+
+![手机 App「订阅」页里的 webrtc/phone/cmd（SUBACK 授予 QoS 1）](webrtc/phone-05-phone-subscription.png)
+
+### 7.4 关键日志摘录
+
+**网页日志面板**（第二个观看端 `ee47482b` 的完整一次会话，`index.html` 右下角面板原文）：
+
+```text
+18:10:21.179SYS开始观看：viewerId=ee47482b camId=phone ws=ws://192.168.2.16:8086（未填 STUN → 局域网只用 host candidate）
+18:10:21.189SYSMQTT 已连接（clientId=viewer-phone-ee47482b）
+18:10:21.189SYS订阅 webrtc/phone/event（QoS 1）
+18:10:21.190SYS已订阅 webrtc/phone/event（授予 QoS 1）
+18:10:21.191SYS创建 RTCPeerConnection，iceServers=空（仅 host candidate）
+18:10:21.192SYS已添加 transceiver：video recvonly + audio recvonly
+18:10:21.195TXoffer → webrtc/phone/cmd {"v":1,"type":"offer","from":"ee47482b","sdp":"<SDP 7091 字符: v=0…>"}
+18:10:21.203SYSoffer 已发布（QoS 1）；发送缓存的本地 candidate 共 0 条
+18:10:21.204TXcandidate → webrtc/phone/cmd {"v":1,"type":"candidate","from":"ee47482b","to":"phone","candidate":"candidate:2021001747 1 udp 2113937151 6c1cd224-…","sdpMid":"0","sdpMLineIndex":0}
+18:10:21.205TXcandidate → webrtc/phone/cmd {…"sdpMid":"1","sdpMLineIndex":1}
+18:10:21.324SYS本地 ICE 候选收集结束（candidate 为空字符串，按协议不必发送）
+18:10:21.334RXanswer ← webrtc/phone/event {"v":1,"type":"answer","from":"phone","to":"ee47482b","sdp":"<SDP 3644 字符: v=0…>"}
+18:10:21.334RXstate ← webrtc/phone/event {"v":1,"type":"state","from":"phone","to":"ee47482b","value":"connecting"}
+18:10:21.336SYSontrack：收到远端 video 轨道（id=40160213-…）
+18:10:21.337SYSontrack：收到远端 audio 轨道（id=bdbc61e1-…）
+18:10:21.338SYSsetRemoteDescription(answer) 成功
+18:10:21.343RXcandidate ← webrtc/phone/event {…"candidate":"candidate:1396315332 1 udp 2122260223 192.168.2.15 49230 typ host…","sdpMLineIndex":0,"sdpMid":"0"}
+18:10:21.344SYSaddIceCandidate 成功
+18:10:21.344SYSICE connectionState=checking
+18:10:21.345SYSPC connectionState=connecting
+18:10:21.411SYSICE connectionState=connected
+18:10:21.459SYSPC connectionState=connected
+18:10:21.475RXstate ← webrtc/phone/event {"v":1,"type":"state","from":"phone","to":"ee47482b","value":"connected"}
+```
+
+**`mqttd -addr :18830 -ws-addr :8086 -debug` eventlog**（节选，payload 按 eventlog 默认只打印前 16 字节 + 总长度）：
+
+```text
+# 手机（摄像头端）TCP 连接 + 订阅 cmd
+17:55:34.563500 event=CONNECT client="android-2fa99683" remote="192.168.2.15:45332" protocol_version=4 clean_session=true keepalive=60 client_id="android-2fa99683" username="" will=true will_topic="lab/will" …
+17:56:05.969313 event=SUBSCRIBE client="android-2fa99683" packet_id=65526 subscriptions=[webrtc/phone/cmd@qos1]
+17:56:05.969372 event=SUBSCRIBED client="android-2fa99683" packet_id=65526 subscriptions=[webrtc/phone/cmd@qos1] reason_codes=[1]
+
+# 浏览器（观看端，WebSocket）连接 + 订阅 event + 发 offer
+17:56:18.283846 event=CONNECT client="viewer-phone-17af50c8" remote="192.168.2.16:49902" protocol_version=4 clean_session=true keepalive=30 client_id="viewer-phone-17af50c8" username="" will=false
+17:56:18.293907 event=SUBSCRIBE client="viewer-phone-17af50c8" packet_id=38473 subscriptions=[webrtc/phone/event@qos1]
+17:56:18.293933 event=SUBSCRIBED client="viewer-phone-17af50c8" packet_id=38473 subscriptions=[webrtc/phone/event@qos1] reason_codes=[1]
+17:56:18.444848 event=PUBLISH_RECV client="viewer-phone-17af50c8" type=PUBLISH packet_id=38474 topic="webrtc/phone/cmd" qos=1 retain=false dup=false payload_len=7613 payload=7b 22 76 22 3a 31 2c 22 74 79 70 65 22 3a 22 6f…(共 7613 字节)
+                                                                                                                       # 7b 22 76 22 3a 31 2c 22 74 79 70 65 22 3a 22 6f = {"v":1,"type":"o → offer
+# 手机回 answer / state=connecting / candidate / state=connected
+17:56:18.593550 event=PUBLISH_RECV client="android-2fa99683" type=PUBLISH packet_id=1 topic="webrtc/phone/event" qos=1 retain=false dup=false payload_len=3901 payload=7b 22 76 22 3a 31 2c 22 74 79 70 65 22 3a 22 61…(共 3901 字节)
+                                                                                                                       # …"type":"a = answer
+17:56:18.593750 event=PUBLISH_RECV client="android-2fa99683" … topic="webrtc/phone/event" … payload_len=74 … payload=7b 22 76 22 3a 31 2c 22 74 79 70 65 22 3a 22 73…(共 74 字节)
+                                                                                                                       # …"type":"s = state(connecting)
+17:56:18.605367 event=PUBLISH_RECV client="android-2fa99683" … payload_len=221 … payload=7b 22 76 22 3a 31 2c 22 74 79 70 65 22 3a 22 63…(共 221 字节)
+                                                                                                                       # …"type":"c = candidate
+17:56:18.671650 event=PUBLISH_RECV client="android-2fa99683" … payload_len=73 … payload=7b 22 76 22 3a 31 2c 22 74 79 70 65 22 3a 22 73…(共 73 字节)
+                                                                                                                       # …"type":"s = state(connected)
+
+# 观看端退出（挂断 / 被替换 / 摄像头端关开关都会走到这里）
+18:00:52.402035 event=DISCONNECT client="viewer-phone-17af50c8" error="websocket: close 1005 (no status)" expire=true clean_session=true will=false
+```
+
+**手机端（Android logcat，tag `WebrtcController`）**：
+
+```text
+18:03:05.224 I WebrtcController: 视频采集准备完成：camera=0 front=false 目标 1280x720@30fps
+18:03:05.228 I WebrtcController: 音频轨道已创建（enabled=true）
+18:03:05.230 I WebrtcController: 直播已开始 camId=phone mic=true 订阅=webrtc/phone/cmd
+18:04:46.201 I WebrtcController: 观看端替换：向旧观看端 b5df4ca2 发送 bye(replaced)
+18:04:46.360 I WebrtcController: 收到 offer from=7e37f268（7091 chars），开始协商
+18:05:30.914 I WebrtcController: 切换摄像头完成：front=true
+18:10:41.107 I WebrtcController: 切后台：已暂停相机采集（PeerConnection 保持）
+18:10:50.296 I WebrtcController: 回前台：已恢复相机采集
+```
+
+### 7.5 数据记录
+
+**「点开始观看 → 出画面」时延**（`performance.now()` / `Date.now()` 在页面里记录，`pcEvents` 由注入的 `RTCPeerConnection` 包装器打点）：
+
+| 场景 | viewerId | 建 PC | ontrack video | ICE connected | PC connected | 第一帧出画面 |
+|---|---|---|---|---|---|---|
+| 首次连接（后摄，无麦） | `17af50c8` | — | — | ~390 ms | ~390 ms | — |
+| 挂断后重连（后摄，无麦） | `6dc7da15` | 25 ms | 279 ms | 303 ms | 330 ms | **545 ms** |
+| 开麦克风后重连（后摄） | `b5df4ca2` | — | — | 318 ms | 338 ms | **494 ms** |
+| 第二观看端（替换，后摄）+ 音频 | `7e37f268` | 115 ms | 382 ms | 514 ms | 536 ms | **691 ms** |
+| 关开关再开（前摄）+ 音频 | `ee47482b` | — | — | 250 ms | 294 ms | **470 ms** |
+
+**`getStats()` 摘录（网页观看端）**：
+
+```text
+# 视频入站（前摄、720p、30fps、0 丢包）
+inbound-rtp video: packetsReceived=2155 packetsLost=0 bytesReceived=1878299
+                  framesDecoded=749 framesReceived=759 frameWidth=960 frameHeight=540 framesPerSecond=30 jitter=0.023 codec=video/VP8
+# 音频入站（Opus，证明“网页有声音”）
+inbound-rtp audio: packetsReceived=2421 bytesReceived=97791 totalSamplesReceived=2318880
+totalAudioEnergy=0.006882 totalSamplesDuration=48.32 audioLevel=9.16e-05
+# 选中候选对（同 Wi-Fi host 直连，RTT 8 ms）
+candidate-pair: local=prflx 59711/udp ↔ remote=host 192.168.2.15:48529/udp  currentRoundTripTime=0.008
+transport: dtlsState=connected iceState=connected
+```
+
+- 浏览器发出的 candidate 是 **mDNS 混淆主机名**（`candidate:2021001747 1 udp 2113937151 6c1cd224-…`），Android 端 libwebrtc 通过 mDNS 解析成功，未影响连接；
+  选中候选对时手机侧是 `192.168.2.15:48529` host，浏览器侧是 `prflx`（对端看到的是局域网地址）。
+- 手机端发送分辨率会随带宽自适应：后摄暗场景刚连上时是 `270×480`（甚至 `180×320`），几秒后爬到 `640×360 / 960×540`；前置摄像头画面亮，很快到 `1280×720`。
+
+### 7.6 踩坑
+
+1. **`screencapture` 权限**：agent 进程没有屏幕录制权限（`could not create image from display`），但 Terminal 有；
+   所以 Mac 截屏都是 `osascript` 让 Terminal 延迟执行 `screencapture -x`。注意 Terminal 窗口会挡在截图里，
+   需要先把所有 Terminal 窗口最小化再把 Chrome 切回前台（窗口在执行命令时无法最小化，要让命令用 `&` 后台执行）。
+2. **Chrome 自动播放**：`?auto=1` 或 JS `.click()` 不算用户手势，带声音的 video 会被拦截成静音；
+   用 CDP `Runtime.evaluate` 带 `userGesture: true` 点「开始观看」才能验证「有声音自动播放」（本次 5/5 次都没被拦截）。
+3. **CDP 注入时机**：`Page.addScriptToEvaluateOnNewDocument` 的注册跟着 CDP WebSocket 会话走，脚本进程一退出就失效；
+   这次改成页面加载完后再 `Runtime.evaluate` 包装 `window.RTCPeerConnection`（页面只在点按钮时才 `new RTCPeerConnection`，所以来得及），
+   用来读 `pc.getStats()` 的音频字段——页面自带面板只显示视频统计。
+4. **后摄是黑的**：手机平放在桌上，后摄对着深色桌面，画面几乎全黑，第一次截图看起来像“黑屏”；
+   看 `getStats` 的 `framesReceived` 和日志里的 `视频轨道出帧` 才知道其实在出帧。切到前摄（拍到 Mac 屏幕）画面就亮了。
+5. **长时间后台会断**：切后台超过约 10 秒，Android 会冻结后台进程，ICE consent 失败→ `DISCONNECTED` → `FAILED`，
+   PC 被关掉（App 显示 `错误 · ICE 连接失败（viewer=…），等待新的 offer…`）；同一时间手机 TCP 也会被 reset，
+   MQTT 自动重连后会恢复订阅（eventlog 里能看到重新 `SUBSCRIBED webrtc/phone/cmd`）。
+   **10 秒以内的后台切换没问题**（第 8 项）；想要后台长期推流需要前台服务（本仓库没做）。
+6. **手机被占用/切到图库**会直接把 App 挤到后台（本次测试中途出现过两次，一次切到视频播放器、一次切到相册），
+   导致上面的 ICE 失败；联调时先确认 `adb shell dumpsys window | grep mCurrentFocus` 是 `com.eggacher.mqttlab/.MainActivity`。
+   接口层面这也验证了健壮性：PC 失败后 App 仍在订阅 `webrtc/phone/cmd`，新 offer 一来就能重新连上。
+7. **端口**：`:1883` 被 owner 的 mqttd 占着，本次用 `-addr :18830`；`weblab -ws-addr :8086` 只是给页面默认值用，
+   页面 URL 里显式带 `?ws=ws://192.168.2.16:8086` 更保险；机器上 `:8086` 空闲，不需要换端口。
+8. **页面用 `127.0.0.1` 打开、WS 用 `192.168.2.16`**：`mqttd` 的 `CheckOrigin` 恒为 true，跨源没问题；
+   观看端不采集本地设备，不需要安全上下文，所以可以用局域网 IP 打开。
+
+## 8. 排障
 
 按「先信令、再 ICE、再媒体」顺序查：
 
@@ -498,7 +694,7 @@ ok      github.com/eggacher/mqtt-lab/internal/brokerapp
 
 ---
 
-## 8. 和涂鸦 / 小米摄像头「信令 + P2P」的对应关系
+## 9. 和涂鸦 / 小米摄像头「信令 + P2P」的对应关系
 
 涂鸦（Tuya）和小米/米家摄像头的实时观看，本质上都是「**信令通道 + P2P 媒体**」两段式；我们的实验
 把云端部分换成本地 MQTT broker，把 P2P 媒体换成标准 WebRTC：
@@ -523,7 +719,7 @@ ok      github.com/eggacher/mqtt-lab/internal/brokerapp
 
 ---
 
-## 9. 已知限制
+## 10. 已知限制
 
 - **只支持局域网（同一 Wi-Fi/网段）**：没有配置 STUN/TURN，跨网/NAT 后无法直连；`stun` 输入框只是预留。
 - **同一时刻只支持一个观看端**：新 offer 会替换旧观看端（旧端收到 `bye(reason=replaced)` 并显示提示）。
@@ -539,14 +735,21 @@ ok      github.com/eggacher/mqtt-lab/internal/brokerapp
   1280×720@30fps）；这是浏览器 BWE 的正常行为，不是采集失败。
 - **网页端不重新协商/自动重连**：MQTT 断开或需要重启会话时重新点「开始观看」/重新打开直播开关；
   `fakecam` 收到 `bye` 会关 PC 但保持直播和订阅，等待下一个 offer。
-- **没有测试真实物理摄像头**：本次验证机器无物理摄像头设备，使用 Chrome 假摄像头设备验证了完整信令与媒体链路；
-  代码里的 `getUserMedia` 约束（理想 1280×720@30fps）与真实设备一致，仍需在有摄像头的 Mac / 真机上做一次目视确认。
+- **没有测试 Mac 物理摄像头**：6.x 的 fakecam 验证机器无物理摄像头，用了 Chrome 假摄像头设备；
+  真实摄像头链路已在第 7 节用 **Android 真机（OnePlus PHK110）** 验证（后摄/前摄/麦克风均通）。
+- **手机端后台不推流**：Android 直播页没有前台服务，切后台只 `stopCapture()` 保持 PC；
+  实测 10 秒内回前台能继续（第 7 节第 8 项），但超过约十几秒后 Android 冻结后台进程，
+  ICE consent 失败 → `DISCONNECTED/FAILED`，PC 被关（App 会显示 `ICE 连接失败…等待新的 offer`，再点「开始观看」即可重连）。
+- **手机端麦克风中途打开只对下一位观看端生效**：offer 时决定 answer 里有没有 audio m-line；
+  想要声音请在点「开始直播」前先开麦克风（第 7 节第 3 项）。
+- **手机端发送分辨率随带宽自适应**：采集固定 1280×720@30fps，但暗场景/后摄刚连上时发送分辨率可能只有 270×480，
+  几秒后才爬升（前摄亮场景很快到 1280×720）；切前摄时相机重开会丢少量包（`packetsLost` 小幅增长但不重协商）。
 - **浏览器/设备兼容性**：以 Chrome 159 验证；Safari/Firefox 理论上支持同一套 WebRTC + mqtt.js，但未逐项验证。
 - **信令不进消息时间线**：网页端只有信令日志（SDP 截断），没有聊天/消息时间线；Android 端的对应要求由另一 worker 保证。
 
 ---
 
-## 10. 相关文件与命令
+## 11. 相关文件与命令
 
 ```bash
 # 单元/集成测试（含 Paho WS 测试）
