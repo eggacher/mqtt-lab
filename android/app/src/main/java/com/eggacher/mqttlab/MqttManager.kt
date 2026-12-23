@@ -231,9 +231,20 @@ class MqttManager {
                     )
                     val auto = pendingAutoSubscribe
                     pendingAutoSubscribe = null
-                    if (auto != null && !hasSubscription(auto.first)) {
-                        // 走公开的 subscribe()，这样订阅列表里也会出现等待 SUBACK 的记录
-                        subscribe(auto.first, auto.second)
+                    // 每次 CONNECT 成功都重新发一遍本地订阅列表里的订阅：
+                    // 手动断开再连接会创建新的 HiveMQ client，而 Clean Session=true 时 broker 已经丢掉了旧订阅，
+                    // 但 App 的订阅列表还保留着上次的记录（界面显示已订阅，实际 broker 端已经没有订阅）。
+                    // 重新 SUBSCRIBE 在持久会话（Clean Session=false / sessionPresent=true）下也是幂等且合法的。
+                    val toRestore = _subscriptions.value
+                        .filter { it.status == SubscriptionStatus.Granted }
+                        .map { it.filter to it.requestedQos }
+                        .toMutableList()
+                    if (auto != null && toRestore.none { it.first == auto.first }) {
+                        toRestore.add(auto)
+                    }
+                    for ((filter, qos) in toRestore) {
+                        // 走公开的 subscribe()，这样订阅列表里也会刷新等待 SUBACK 的记录
+                        subscribe(filter, qos)
                     }
                 }
             }
@@ -470,9 +481,6 @@ class MqttManager {
             }
         }
     }
-
-    private fun hasSubscription(filter: String): Boolean =
-        _subscriptions.value.any { it.filter == filter && it.status == SubscriptionStatus.Granted }
 
     // ------------------------------------------------------------------
     // 发布

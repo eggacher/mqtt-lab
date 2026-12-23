@@ -23,6 +23,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	mqtt "github.com/mochi-mqtt/server/v2"
 	"github.com/mochi-mqtt/server/v2/packets"
@@ -57,6 +58,11 @@ type Hook struct {
 	trace          bool
 	payloadPreview int
 	logger         *log.Logger
+
+	// willPublished 记录本次连接是否已经触发过遗嘱（OnWill 被调用）。
+	// mochi 的 sendLWT 在发布遗嘱后会把 cl.Properties.Will.Flag 清 0，
+	// 等到 OnDisconnect 时再读 Flag 永远是 false，所以改在 OnWill 里打标记、OnDisconnect 消费。
+	willPublished sync.Map // map[*mqtt.Client]struct{}
 }
 
 // New 创建一个 eventlog hook。传给 AddHook 的 config 可以留 nil。
@@ -374,7 +380,7 @@ func (h *Hook) OnDisconnect(cl *mqtt.Client, err error, expire bool) {
 	}
 	will := false
 	if cl != nil {
-		will = cl.Properties.Will.Flag == 1
+		_, will = h.willPublished.LoadAndDelete(cl)
 	}
 	h.emit("DISCONNECT",
 		"client="+quote(clientID(cl)),
@@ -578,7 +584,7 @@ func (h *Hook) OnPublishDropped(cl *mqtt.Client, pk packets.Packet) {
 	)
 }
 
-// OnRetainMessage 在保留消息被保存/删除时触发；r 是 mochi 的内部结果码（>0 保存，0 清除）。
+// OnRetainMessage 在保留消息被保存/删除时触发；r 是 mochi 的内部结果码（1=保存，-1=清除了原有保留消息，0=无需清除）。
 func (h *Hook) OnRetainMessage(cl *mqtt.Client, pk packets.Packet, r int64) {
 	h.emit("RETAIN_SET",
 		"client="+quote(clientID(cl)),
@@ -656,6 +662,9 @@ func (h *Hook) OnPacketIDExhausted(cl *mqtt.Client, pk packets.Packet) {
 
 // OnWill 在发布遗嘱前触发，可修改遗嘱内容；这里只记录并原样返回。
 func (h *Hook) OnWill(cl *mqtt.Client, will mqtt.Will) (mqtt.Will, error) {
+	if cl != nil {
+		h.willPublished.Store(cl, struct{}{})
+	}
 	h.emit("WILL",
 		"client="+quote(clientID(cl)),
 		"topic="+quote(will.TopicName),
